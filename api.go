@@ -20,6 +20,8 @@ func (this *Client) EmitAsync(en eventname.T, args ...any) (call *Call) {
 	return this.emit_async(msgtype.Req, en, *opt, args...)
 }
 
+// EmitSomeOne 随机选一个监听者投递（其余监听者不执行回调），等它返回。
+// 与 Emit（广播给全部）不同，适用于"一件事只该被一个节点处理"的竞争消费者场景。
 func (this *Client) EmitSomeOne(en eventname.T, args ...any) error {
 	call := <-this.EmitSomeOneAsnyc(en, args...).Done
 	return call.Err
@@ -29,6 +31,20 @@ func (this *Client) EmitSomeOneAsnyc(en eventname.T, args ...any) *Call {
 	opt := SendOptions()
 	opt.mergeClientOption(this.opt)
 	return this.emit_async(msgtype.ReqRandOne, en, *opt, args...)
+}
+
+// EmitFastest 广播给所有监听者，谁先回包就用谁的结果。
+// 注意：所有监听者都会执行回调，只是结果只取最快的一个。因此只适用于
+// 无副作用 / 幂等的场景（多副本读、冗余计算），有副作用的 topic 会重复执行。
+func (this *Client) EmitFastest(en eventname.T, args ...any) error {
+	call := <-this.EmitFastestAsync(en, args...).Done
+	return call.Err
+}
+
+func (this *Client) EmitFastestAsync(en eventname.T, args ...any) *Call {
+	opt := SendOptions()
+	opt.mergeClientOption(this.opt)
+	return this.emit_async(msgtype.ReqFastest, en, *opt, args...)
 }
 
 // EmitBatch 批量发布：并发发送同一事件的多个参数组合，等所有监听者都响应后返回。

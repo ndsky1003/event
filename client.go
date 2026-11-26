@@ -164,9 +164,9 @@ func (this *Client) HandleMsg(body []byte) error {
 		return fmt.Errorf("%w,read body err:%w", ErrClientDecode, err)
 	}
 	switch got.T {
-	case msgtype.Req, msgtype.ReqRandOne:
+	case msgtype.Req, msgtype.ReqRandOne, msgtype.ReqFastest:
 		go this.func_call(&got)
-	case msgtype.Res, msgtype.ResRandOne, msgtype.On:
+	case msgtype.Res, msgtype.On:
 		this.resolve(&got)
 	default:
 		slog.Info("invalid msg", "msg", got)
@@ -186,7 +186,7 @@ func (this *Client) resolve(got *msg.Msg) {
 	}
 	if got.Err != "" {
 		var err error
-		if *this.opt.is_wrap_error {
+		if call.Msg.IsWrapError() {
 			err = fmt.Errorf("%w,%v", ErrServer, got.Err)
 		} else {
 			err = errors.New(got.Err)
@@ -285,14 +285,11 @@ func (this *Client) parse(coderType coder.T, req_body_data []byte, req_args_coun
 
 func (this *Client) func_call(req *msg.Msg) {
 	et := req.EventName
-	t := msgtype.Res
-	if req.T == msgtype.ReqRandOne {
-		t = msgtype.ResRandOne
-	}
 	res := &msg.Msg{
-		T:         t,
+		T:         msgtype.Res,
 		Seq:       req.Seq,
 		EventName: et,
+		Flag:      req.Flag,
 	}
 	// 回调 panic 时兜底回一个错误包：否则服务端 pending 干等 Timeout（默认 10s）。
 	// 这里的 recover 只保护当前 goroutine（func_call 是被 go 出来的），
@@ -333,7 +330,7 @@ func (this *Client) func_call(req *msg.Msg) {
 				err_value := returnValues[0]
 				if err_value.IsValid() && !err_value.IsNil() {
 					appendErr := err_value.Interface().(error)
-					if *this.opt.is_wrap_error {
+					if req.IsWrapError() {
 						appendErr = fmt.Errorf("[client:%v,topic:%v,event:%s,err:%w]", *this.opt.name, tp.GetEventName(), et, appendErr)
 					}
 					errs = append(errs, appendErr)
@@ -420,6 +417,11 @@ func (this *Client) emit_async(t msgtype.T, en eventname.T, opt SendOption, args
 		T:         t,
 		EventName: en,
 		Coder:     *opt.ct,
+	}
+	// flag bit0：是否包装错误。默认 true（保持历史行为），SendOption 可覆盖。
+	// 这个 flag 随消息贯穿整条链路，控制远端监听者/服务端/发布者自身的错误包装。
+	if opt.wrap == nil || *opt.wrap {
+		m.Flag |= msg.FlagWrapError
 	}
 	call = NewCall(m)
 	if m.EventName == "" {

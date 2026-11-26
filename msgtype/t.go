@@ -14,9 +14,9 @@ const (
 	Verify
 	On         //监听事件
 	Req        //请求,默认响应所有的,所有均没error,才代表这次调用成功了
-	ReqRandOne //请求,一堆多的情况下,默认响应最快的那个结果
+	ReqRandOne //请求,随机选一个监听者,只投递给它(其余不执行)
+	ReqFastest //请求,广播给所有监听者,谁先返回用谁的结果
 	Res        //响应
-	ResRandOne //响应
 )
 
 var m = [...]string{
@@ -25,8 +25,8 @@ var m = [...]string{
 	On:         "On",
 	Req:        "Req",
 	ReqRandOne: "ReqRandOne",
+	ReqFastest: "ReqFastest",
 	Res:        "Res",
-	ResRandOne: "ResRandOne",
 }
 
 func (this T) String() string {

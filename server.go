@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"os"
 	"slices"
@@ -65,6 +66,13 @@ type server_call struct {
 	// pending 永远等不到 0，只能靠 Timeout 收尾。
 	settled map[uint32]struct{}
 	errs    []error
+	// flag 原始请求的 flag 位（发布者发送时设置），服务端结算错误时用它
+	// 决定是否包装。监听者回包里的 flag 也是同一个值，这里存一份更稳：
+	// dispatch_failed / closeLocked 构造的结算消息没有上游 frame 可带 flag。
+	flag uint8
+	// t 原始请求的消息类型。settleLocked 靠它区分 ReqFastest（谁先回谁赢，
+	// leftCount 没归零也要立即结算）与 Req（等所有监听者回包）。
+	t msgtype.T
 }
 
 // hasTarget 这次请求是否投递给了 sid。
@@ -97,7 +105,6 @@ func NewServer(opts ...*ServerOption) *server {
 		SetSecret("").
 		SetTimeout(10 * time.Second).
 		SetHeartInterval(20 * time.Second).
-		SetIsWrapError(true).
 		merges(opts...)
 	go c.tm.Run()
 	return c
@@ -356,9 +363,9 @@ func (this *server) handle(sid uint32, sname string, frame *msg.Msg) {
 	switch frame.T {
 	case msgtype.On:
 		this.on(sid, frame)
-	case msgtype.Req, msgtype.ReqRandOne:
+	case msgtype.Req, msgtype.ReqRandOne, msgtype.ReqFastest:
 		this.req(sid, frame)
-	case msgtype.Res, msgtype.ResRandOne:
+	case msgtype.Res:
 		this.settle(sid, sname, frame)
 	default:
 		slog.Info("丢弃", "sid", sid, "name", sname, "msg", frame)
@@ -429,21 +436,31 @@ func (this *server) req(sid uint32, frame *msg.Msg) {
 		origin_sid: sid,
 		origin_seq: origin_seq,
 		settled:    make(map[uint32]struct{}),
+		flag:       frame.Flag,
+		t:          frame.T,
 	}
-	var hasSendServiceID = map[uint32]struct{}{}
+	seen := make(map[uint32]struct{})
+	var candidates []uint32
 	this.l.Lock()
 	this.pending[server_seq] = s_call
 	this.matchLocked(et, func(ts *topicSids) {
 		for lsid := range ts.sids {
-			if _, ok := hasSendServiceID[lsid]; ok {
+			if _, ok := seen[lsid]; ok {
 				continue
 			}
-			hasSendServiceID[lsid] = struct{}{}
-			s_call.serverReqCount++
-			// 记下投递给了谁：连接半路死掉时 closeLocked 扫 pending 要用它收尾
-			s_call.targets = append(s_call.targets, lsid)
+			seen[lsid] = struct{}{}
+			candidates = append(candidates, lsid)
 		}
 	})
+	// ReqRandOne 随机选一个监听者，只投递给它（其余不执行）；Req 仍是广播全部。
+	if frame.T == msgtype.ReqRandOne && len(candidates) > 1 {
+		candidates = []uint32{candidates[rand.IntN(len(candidates))]}
+	}
+	for _, lsid := range candidates {
+		s_call.serverReqCount++
+		// 记下投递给了谁：连接半路死掉时 closeLocked 扫 pending 要用它收尾
+		s_call.targets = append(s_call.targets, lsid)
+	}
 	isDone := s_call.serverReqCount > 0
 	if isDone {
 		// 定时器必须在锁内创建：res() 会在锁内读 s_call.tn 并 Stop，
@@ -454,7 +471,7 @@ func (this *server) req(sid uint32, frame *msg.Msg) {
 	}
 	this.l.Unlock()
 
-	for lsid := range hasSendServiceID {
+	for _, lsid := range candidates {
 		if err := this.write(lsid, frame); err != nil {
 			// 投递失败意味着这个监听者永远不会回包。不补偿计数的话，
 			// pending 只能等到 Timeout（默认 10s）才释放，发布者白等 10 秒
@@ -513,7 +530,7 @@ func (this *server) settleLocked(sid uint32, serviceName string, m *msg.Msg) *pe
 	leftCount := s_call.serverReqCount
 	if e := m.Err; e != "" {
 		var ee error
-		if *this.opt.is_wrap_error {
+		if s_call.flag&msg.FlagWrapError != 0 {
 			ee = fmt.Errorf("Name:[%s],Err:[%s]", serviceName, e)
 		} else {
 			ee = errors.New(e)
@@ -523,7 +540,9 @@ func (this *server) settleLocked(sid uint32, serviceName string, m *msg.Msg) *pe
 	// 是否在锁外写回，必须在锁内用局部变量决定：
 	// 锁外再读 s_call.serverReqCount 会与其它 goroutine 的 -- 竞争，
 	// 导致重复写回、或把没聚合完整的错误先发出去（TODO.md 第 1 条）。
-	if leftCount != 0 && m.T != msgtype.ResRandOne {
+	// ReqFastest 谁先回谁赢：leftCount 没归零也要立即结算写回发布者；
+	// Req 必须等所有监听者都回包。ReqRandOne 只投递一个，leftCount 恒为 0，不受影响。
+	if leftCount != 0 && s_call.t != msgtype.ReqFastest {
 		return nil
 	}
 	if len(s_call.errs) > 0 {

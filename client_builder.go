@@ -18,6 +18,21 @@ func (this *builder) BuildMsgType(t msgtype.T) *builder {
 	return this
 }
 
+func (this *builder) BuildReq() *builder {
+	this.t = msgtype.Req
+	return this
+}
+
+func (this *builder) BuildReqRandOne() *builder {
+	this.t = msgtype.ReqRandOne
+	return this
+}
+
+func (this *builder) BuildReqFastest() *builder {
+	this.t = msgtype.ReqFastest
+	return this
+}
+
 func (this *builder) BuildEventName(en eventname.T) *builder {
 	this.en = en
 	return this
@@ -40,4 +55,13 @@ func (this *builder) Send() (call *Call) {
 	}
 	call = this.client.emit_async(this.t, this.en, this.opt, this.args...)
 	return
+}
+
+func (this *builder) Emit() (err error) {
+	call := <-this.EmitAsync().Done
+	return call.Err
+}
+
+func (this *builder) EmitAsync() (call *Call) {
+	return this.Send()
 }

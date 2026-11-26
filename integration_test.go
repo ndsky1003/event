@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -992,4 +993,115 @@ func TestServerShutdown(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Shutdown 之后 Listen 应当立即返回")
 	}
+}
+
+// EmitSomeOne（ReqRandOne）必须随机选一个监听者，只投递给它：
+// 每次恰好一个回调执行，其余监听者不执行。
+func TestEmitSomeOneOnlyOneListener(t *testing.T) {
+	addr, srv := startServer(t, ServerOptions().SetHeartInterval(time.Second))
+
+	const subCount = 4
+	var counts [subCount]atomic.Int32
+
+	for i := 0; i < subCount; i++ {
+		idx := i
+		sub := Dial(addr, ClientOptions().
+			SetName(fmt.Sprintf("sub%d", idx)).
+			SetHeartInterval(time.Second).
+			SetCheckInterval(200*time.Millisecond))
+		defer sub.Close()
+		sub.On("itest.randone", func() error {
+			counts[idx].Add(1)
+			return nil
+		})
+	}
+
+	waitFor(t, 5*time.Second, "所有订阅者注册完成", func() bool {
+		return listenerCount(srv) == subCount
+	})
+
+	pub := Dial(addr, ClientOptions().
+		SetName("pub-randone").
+		SetHeartInterval(time.Second).
+		SetCheckInterval(200*time.Millisecond))
+	defer pub.Close()
+	waitFor(t, 5*time.Second, "发布者连接建立", func() bool { return isConnected(pub) })
+
+	const n = 200
+	for i := 0; i < n; i++ {
+		if err := pub.EmitSomeOne("itest.randone"); err != nil {
+			t.Fatalf("第 %d 次 EmitSomeOne 失败: %v", i, err)
+		}
+	}
+
+	var total int32
+	executed := 0
+	loaded := make([]int32, subCount)
+	for i := 0; i < subCount; i++ {
+		c := counts[i].Load()
+		total += c
+		loaded[i] = c
+		if c > 0 {
+			executed++
+		}
+	}
+	if total != n {
+		t.Fatalf("回调总执行次数 %d != %d，说明不是每次恰好一个监听者执行", total, n)
+	}
+	// 随机性：200 次随机选 4 个，几乎不可能只有一个订阅者被执行过。
+	if executed < 2 {
+		t.Fatalf("随机性可疑：%d 次里只有 %d 个订阅者被执行过", n, executed)
+	}
+	t.Logf("总执行 %d 次，分布: %v", total, loaded)
+}
+
+// EmitFastest（ReqFastest）必须广播给所有监听者、但只采用最快那个的响应：
+// 快的先回，发布者拿到快的错误；慢的虽然也执行了回调，但其结果被丢弃。
+func TestEmitFastestUsesFastest(t *testing.T) {
+	addr, srv := startServer(t, ServerOptions().SetHeartInterval(time.Second))
+
+	names := []string{"fast", "mid", "slow"}
+	delays := []time.Duration{50 * time.Millisecond, 300 * time.Millisecond, 600 * time.Millisecond}
+	var executed [3]atomic.Int32
+
+	for i := 0; i < 3; i++ {
+		idx := i
+		sub := Dial(addr, ClientOptions().
+			SetName(names[idx]).
+			SetHeartInterval(time.Second).
+			SetCheckInterval(200*time.Millisecond))
+		defer sub.Close()
+		sub.On("itest.fastest", func() error {
+			executed[idx].Add(1)
+			time.Sleep(delays[idx])
+			return fmt.Errorf("from-%s", names[idx])
+		})
+	}
+
+	waitFor(t, 5*time.Second, "所有订阅者注册完成", func() bool {
+		return listenerCount(srv) == 3
+	})
+
+	pub := Dial(addr, ClientOptions().
+		SetName("pub-fastest").
+		SetHeartInterval(time.Second).
+		SetCheckInterval(200*time.Millisecond))
+	defer pub.Close()
+	waitFor(t, 5*time.Second, "发布者连接建立", func() bool { return isConnected(pub) })
+
+	err := pub.EmitFastest("itest.fastest")
+	if err == nil {
+		t.Fatal("期望返回错误，实际 nil")
+	}
+	if !strings.Contains(err.Error(), "from-fast") {
+		t.Fatalf("期望采用最快监听器(fast)的结果，实际: %v", err)
+	}
+	if strings.Contains(err.Error(), "from-mid") || strings.Contains(err.Error(), "from-slow") {
+		t.Fatalf("不该包含慢监听器的结果（谁先返回用谁），实际: %v", err)
+	}
+
+	// 所有监听器都执行了回调（广播），等最慢的也跑完
+	waitFor(t, 2*time.Second, "所有监听器都执行", func() bool {
+		return executed[0].Load() > 0 && executed[1].Load() > 0 && executed[2].Load() > 0
+	})
 }

@@ -119,7 +119,6 @@ type ServerOption struct {
 	Timeout        *time.Duration //等待所有监听者响应的超时。单位就是 time.Duration 本身,不要再乘 time.Second
 	heart_interval *time.Duration //传输层心跳间隔。单位就是 time.Duration 本身
 	secret         *string
-	is_wrap_error  *bool //默认情况下会包装,这个错误来自哪
 }
 
 func ServerOptions() *ServerOption {
@@ -145,9 +144,6 @@ func (this *ServerOption) merge(opt *ServerOption) {
 	}
 	if opt.secret != nil {
 		this.secret = opt.secret
-	}
-	if opt.is_wrap_error != nil {
-		this.is_wrap_error = opt.is_wrap_error
 	}
 }
 
@@ -177,17 +173,10 @@ func (this *ServerOption) SetSecret(secret string) *ServerOption {
 	return this
 }
 
-func (this *ServerOption) SetIsWrapError(b bool) *ServerOption {
-	if this == nil {
-		return this
-	}
-	this.is_wrap_error = &b
-	return this
-}
-
 type SendOption struct {
 	timeout *time.Duration
 	ct      *coder.T
+	wrap    *bool
 }
 
 func SendOptions() *SendOption {
@@ -212,6 +201,16 @@ func (this *SendOption) SetCoderType(t coder.T) *SendOption {
 	return this
 }
 
+// SetIsWrapError 设置本次发送是否包装错误，覆盖客户端的默认值。
+// 该值会写进 msg.Flag 随消息贯穿整条链路，控制远端监听者、服务端与发布者自身的错误包装。
+func (this *SendOption) SetIsWrapError(b bool) *SendOption {
+	if this == nil {
+		return this
+	}
+	this.wrap = &b
+	return this
+}
+
 func (this *SendOption) merges(opts ...*SendOption) *SendOption {
 	for _, opt := range opts {
 		this.merge(opt)
@@ -229,6 +228,9 @@ func (this *SendOption) merge(opt *SendOption) {
 	if opt.ct != nil {
 		this.ct = opt.ct
 	}
+	if opt.wrap != nil {
+		this.wrap = opt.wrap
+	}
 }
 
 func (this *SendOption) mergeClientOption(opt *ClientOption) {
@@ -237,5 +239,8 @@ func (this *SendOption) mergeClientOption(opt *ClientOption) {
 	}
 	if this.ct == nil && opt.coder_type != nil {
 		this.ct = opt.coder_type
+	}
+	if this.wrap == nil && opt.is_wrap_error != nil {
+		this.wrap = opt.is_wrap_error
 	}
 }

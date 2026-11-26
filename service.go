@@ -99,7 +99,7 @@ func (this *service) HandleMsg(body []byte) error {
 		return fmt.Errorf("%w,decode body err:%w", ErrServer, err)
 	}
 	switch frame.T {
-	case msgtype.On, msgtype.Req, msgtype.ReqRandOne, msgtype.Res, msgtype.ResRandOne:
+	case msgtype.On, msgtype.Req, msgtype.ReqRandOne, msgtype.ReqFastest, msgtype.Res:
 		this.server.handle(this.id, this.name, &frame)
 	default:
 		slog.Info("invalid msg", "msg", frame)

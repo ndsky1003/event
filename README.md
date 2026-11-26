@@ -91,7 +91,6 @@ local := event.Dial("unix:///tmp/event.sock") // 同机走 UDS
 | `SetTimeout(time.Duration)` | 等待所有监听者响应的超时 | `10s` |
 | `SetHeartInterval(time.Duration)` | 心跳间隔（传输层看门狗周期） | `20s` |
 | `SetSecret(string)` | 连接握手密钥，客户端需一致 | 空 |
-| `SetIsWrapError(bool)` | 是否包装错误来源 | `true` |
 
 ### 关闭服务端
 
@@ -115,8 +114,10 @@ if err := srv.Shutdown(); err != nil {
 - `On(t eventname.T, Func any) error` — 注册监听。连接未就绪时会同步阻塞到注册成功（保证 `On` 之后紧跟的 `Emit` 不丢）；`Close` 会打断这个阻塞。
 - `Emit(en eventname.T, args ...any) error` — 发布，等所有监听者返回。
 - `EmitAsync(en eventname.T, args ...any) *Call` — 异步发布。
-- `EmitSomeOne(en eventname.T, args ...any) error` — 发布，只等最快的响应。
+- `EmitSomeOne(en eventname.T, args ...any) error` — 发布，随机选一个监听者投递（其余监听者不执行），等它返回。
 - `EmitSomeOneAsnyc(en eventname.T, args ...any) *Call` — 异步版。
+- `EmitFastest(en eventname.T, args ...any) error` — 发布，广播给所有监听者，谁先返回用谁（所有监听者都会执行，仅适合无副作用/幂等场景）。
+- `EmitFastestAsync(en eventname.T, args ...any) *Call` — 异步版。
 - `EmitBatch(en eventname.T, argsList ...[]any) []error` — 批量发布：并发发送同一事件的多个参数组合，等全部响应后返回。相比逐个同步 `Emit` 快约一个数量级（batch 上限受发送队列容量 512 约束）。
 - `Builder() *builder` — 链式构建一次发送（可自定义消息类型/事件名/发送选项/参数），高级用法。
 - `Close() error` — 彻底关闭：断开当前连接并停止重连，幂等。不用 `Close` 的话，客户端的重连 goroutine 与连接会一直存在。
@@ -129,7 +130,7 @@ if err := srv.Shutdown(); err != nil {
 | `SetSecret(string)` | 握手密钥 | 空 |
 | `SetCheckInterval(time.Duration)` | 断线重连间隔（指数退避的起点） | `2s` |
 | `SetHeartInterval(time.Duration)` | 心跳间隔 | `10s` |
-| `SetIsWrapError(bool)` | 是否包装错误来源 | `true` |
+| `SetIsWrapError(bool)` | 是否包装错误来源（本次发送的默认值，可被 `Builder`/`SendOption` 覆盖） | `true` |
 | `SetCoderType(coder.T)` | 事件参数编码方式（`Raw`/`JSON`/`Msgp`） | `Msgp` |
 
 ### 异步调用
@@ -155,6 +156,74 @@ for i, err := range errs {
         // handle error
     }
 }
+```
+
+### 三种发布模式
+
+同一个 topic 支持三种投递方式：
+
+```go
+// 三选一：
+
+// ① Emit：广播给所有监听者，等全部回包，任一报错则聚合返回。
+err := client.Emit("job", data)
+
+// ② EmitSomeOne：随机选一个监听者投递，其余监听者不执行回调。
+//    适合「一件事只该被一个节点处理」的竞争消费者 / 防重复场景。
+err = client.EmitSomeOne("job", data)
+
+// ③ EmitFastest：广播给所有监听者，谁先回包用谁的结果。
+//    注意：所有监听者都会执行回调（只取最快的一个），
+//    因此只适合无副作用 / 幂等场景（多副本读、冗余计算）。
+err = client.EmitFastest("job", data)
+```
+
+| API | 消息类型 | 投递 | 返回时机 |
+| --- | --- | --- | --- |
+| `Emit` | `Req` | 广播全部 | 所有监听者回包 |
+| `EmitSomeOne` | `ReqRandOne` | 随机一个 | 被选中的那个回包 |
+| `EmitFastest` | `ReqFastest` | 广播全部 | 最快的那个回包 |
+
+### Builder 链式发送
+
+`Builder()` 支持链式构建一次发送，可自定义消息类型、事件名、发送选项和参数：
+
+```go
+// 异步：拿到 *Call 自己等 Done
+call := client.Builder().
+    BuildEventName("db_op").
+    BuildArgs(1, "hello").
+    Send()
+<-call.Done
+if err := call.Err; err != nil {
+    // handle error
+}
+
+// 同步：Emit() 内部已经等 Done
+err := client.Builder().
+    BuildEventName("db_op").
+    BuildArgs(1, "hello").
+    Emit()
+
+// 指定消息类型，等价于 EmitSomeOne / EmitFastest
+err = client.Builder().
+    BuildReqRandOne(). // 随机选一个
+    BuildEventName("db_op").
+    BuildArgs(1, "hello").
+    Emit()
+
+err = client.Builder().
+    BuildReqFastest(). // 广播取最快
+    BuildEventName("db_op").
+    BuildArgs(1, "hello").
+    Emit()
+
+// 单次覆盖发送选项：本次不包装错误（覆盖 ClientOptions 的默认值）
+err = client.Builder().
+    BuildEventName("db_op").
+    BuildSendOption(event.SendOptions().SetIsWrapError(false)).
+    BuildArgs(1, "hello").
+    Emit()
 ```
 
 ## 吞吐从哪来
@@ -210,7 +279,26 @@ QPS = 在途并发数 / 单条往返延迟
 ## 错误处理
 
 - 错误默认被包装以标明来源，可用 `errors.Is` 配合哨兵错误判断，如 `ErrClient`、`ErrServer`、`ErrClientEncode`、`ErrClientDecode`、`ErrConnClosed`（定义在 `err.go`）。
-- 通过 `SetIsWrapError(false)` 可关闭包装。
+- 是否包装由**发布者**在发送时决定：`ClientOptions().SetIsWrapError(bool)` 设默认值，`Builder`/`SendOption` 的 `SetIsWrapError(bool)` 覆盖单次发送。这个开关写进 `msg.Flag` 的 bit0 随消息贯穿整条链路，统一控制远端监听者、服务端与发布者自身对错误的包装。
+
+```go
+// 默认包装（wrap=true）：错误里带完整来源链路
+err := client.Emit("db_op", 1, "hello")
+// err 形如：
+//   ErrServer, Name:[sub], Err:[client:sub, topic:db_op, event:db_op, err:xxx]
+
+// 用 errors.Is 定位错误大类
+if errors.Is(err, event.ErrServer) {
+    // 服务端侧错误
+}
+
+// 关闭包装（wrap=false）：拿到原始错误文本，链路信息被剥掉
+err = client.Builder().
+    BuildEventName("db_op").
+    BuildSendOption(event.SendOptions().SetIsWrapError(false)).
+    BuildArgs(1, "hello").
+    Emit()
+```
 
 ## 注意事项
 

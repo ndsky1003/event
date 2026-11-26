@@ -42,11 +42,11 @@ go vet ./...
 - 回调的入参类型必须与 `Emit` 传入的参数一一对应（msgpack 解码按 `method.argsType` 已存类型解，类型不匹配会报错；参数不够会补零值）。具体类型无需注册；**`interface{}` 参数会丢失具体类型**（整数可能解成 `int8`/`int64`），别用接口参数。
 - msgp 快路径（可选，针对**业务方参数类型**）：跑 `msgp` 生成 `*_gen.go` 后，**值类型参数**（`func(o Outer)`）走 msgp（`MarshalMsg`/`UnmarshalMsg`，基于 []byte）；**指针类型参数**（`func(o *Outer)`）因解码目标是 `**T`（为还原 nil），仍走 msgpack 兜底。两者 struct 默认都是 map 格式，互通。注意：msgp 的 `Decodable`（`DecodeMsg`）内部走 fwd.Reader 缓冲、连续解码会预读丢字节，所以 `coder/msgpack_coder.go` 里只用 `UnmarshalMsg`。
 - msgpack 整数解码**不校验溢出**：`Emit` 传的整数与回调入参位宽不一致会静默截断（如 `int64(300)` 解成 `int8` 得 `44`，不报错），务必保证类型严格一致。
-- `Emit`（`msgtype.Req`）等所有监听者都返回才完成；`EmitSomeOne` 只等最快的响应。`EmitAsync` 返回 `*Call`（`call.Err` / `<-call.Done`）。
+- `Emit`（`msgtype.Req`）等所有监听者都返回才完成；`EmitSomeOne`（`msgtype.ReqRandOne`）随机选一个监听者投递、只等它一个；`EmitFastest`（`msgtype.ReqFastest`）广播给所有监听者、谁先回谁赢（服务端 `settleLocked` 靠 `server_call.t` 区分：`leftCount` 没归零也立即结算）。`EmitAsync` 返回 `*Call`（`call.Err` / `<-call.Done`）。
 - 服务端 `req` 投递失败会**立即**释放 pending（`dispatch_failed` 复用 `res` 的计数与聚合），发布者不会干等 `Timeout`（默认 10s）。但监听者**收包之后**才死/卡死，仍然只能等 Timeout——服务端不替它回包，避免"事件可能已被业务处理"时的重复消费语义。
 - 客户端 `Emit` 自己**没有超时**，全靠服务端回包、或连接断开时 `disconnect`/`stopLocked` 把 pending 全部 `call.done()` 掉。所以给服务端设 `SetTimeout` 时要清楚：它同时是"监听者卡死时发布者的最长阻塞时间"。
 - 单个事件参数个数受 `Msg.BodyCount`（`int8`）限制，别传超过 127 个参数。
-- 错误会默认被包装（`SetIsWrapError`，默认 `true`），用 `errors.Is` 判断时注意包装链上的 `ErrClient`/`ErrServer`/`ErrConnClosed` 等哨兵错误（定义在 `err.go`）。
+- 错误是否包装由**发布者**在发送时决定，不再是各端各用本地配置：`Msg.Flag`（`uint8`，bit0=`msg.FlagWrapError`）由发布者 `emit_async` 写入（默认来自 `ClientOption.SetIsWrapError`，`SendOption.SetIsWrapError` 覆盖），随消息贯穿整条链路——远端监听者 `func_call` 用 `req.IsWrapError()`、服务端 `settleLocked` 用 `server_call.flag`、发布者 `resolve` 用 `call.Msg.IsWrapError()` 各自决定是否包装。`ServerOption` 已删 `SetIsWrapError`。用 `errors.Is` 判断时注意包装链上的 `ErrClient`/`ErrServer`/`ErrConnClosed` 等哨兵错误（定义在 `err.go`）。`Msg` 加了 `Flag` 字段后要重新 `go generate ./...`。
 - `msg.Msg` 上的 `msgpack:"..."` tag **就是线上协议**：msgpack map 格式每条消息都带字段名，短 tag 一条省 50 字节上下。字段名对不上时解码端**不报错、只静默丢字段**，所以两端必须同源。实测 tinylib/msgp codegen 只认 `msgpack:"..."`（忽略 `msgp:"..."` 和 `json:"..."`），所以给 `msg.Msg` 跑 codegen 不会改变线上格式。
 - `Client` 的锁顺序固定为 `rwl -> l`：持 `l` 的路径绝不再去拿 `rwl`，否则与 `On`/`regist_topic_lock`/`disconnect`/`Close` 交叉死锁。
 - **吞吐瓶颈是 syscall，不是序列化**：饱和点 profile 里 `writev`+`read` 占 86%，编码/锁/reflect 加起来不到 3%。同步 `Emit` 是 stop-and-wait，`QPS = 在途并发 / 往返延迟`，`net.Buffers` 平均只攒到 1.18 帧（无货可攒）。要提吞吐靠 `EmitAsync` 流水线（batch 升到 5.86、QPS ×2~3）或加并发，**别去抠编码和拷贝**。实测数字见 `TODO.md` 性能第 3 条。
