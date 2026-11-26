@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,9 +29,9 @@ type topicSids struct {
 }
 
 type server struct {
-	sid uint32
+	sid atomic.Uint32
 	opt *ServerOption
-	seq uint64
+	seq atomic.Uint64
 	tm  timer.Timer //时间轮
 	l   sync.Mutex  //protect under: exact / regs / services / pending / service.tps / listeners
 	// listeners 必须存下来：不存就关不掉，listen() 里的 Accept 错误分支
@@ -69,12 +70,13 @@ type server_call struct {
 // hasTarget 这次请求是否投递给了 sid。
 // targets 通常只有几个（一个 topic 的监听者数量），线性扫比塞一张 map 便宜。
 func (this *server_call) hasTarget(sid uint32) bool {
-	for _, x := range this.targets {
-		if x == sid {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(this.targets, sid)
+	// for _, x := range this.targets {
+	// 	if x == sid {
+	// 		return true
+	// 	}
+	// }
+	// return false
 }
 
 // pendingWrite 一条需要在锁外发出去的消息
@@ -114,8 +116,7 @@ func (this *ServerOption) connOptions() *connOption {
 // 最后一个地址阻塞（保持原有语义），前面的各起一个 goroutine。
 // 想让阻塞的那个返回，就调 Shutdown。
 func (this *server) Listens(addrs ...string) {
-	for i := len(addrs) - 1; i >= 0; i-- {
-		addr := addrs[i]
+	for i, addr := range slices.Backward(addrs) {
 		if i != 0 {
 			go this.listen(addr)
 		} else {
@@ -260,7 +261,7 @@ func (this *server) IsShutdown() bool {
 // handle_conn 一条客户端连接的完整生命周期：握手 → 注册 → 跑读写泵 → 清理。
 // 阻塞直到连接结束，所以清理一定发生，不会漏 service。
 func (this *server) handle_conn(raw net.Conn) {
-	sid := atomic.AddUint32(&this.sid, 1)
+	sid := this.sid.Add(1)
 
 	// New 只起 msgWorker（handler 还是 nil，先不接消息），
 	// 真正的读写在 Serve() 里才起 readPump/writePump。
@@ -421,7 +422,7 @@ func (this *server) matchLocked(et eventname.T, fn func(ts *topicSids)) {
 
 func (this *server) req(sid uint32, frame *msg.Msg) {
 	et := frame.EventName
-	server_seq := atomic.AddUint64(&this.seq, 1)
+	server_seq := this.seq.Add(1)
 	origin_seq := frame.Seq
 	frame.Seq = server_seq
 	s_call := &server_call{

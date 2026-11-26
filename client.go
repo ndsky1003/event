@@ -122,6 +122,7 @@ func (this *Client) connect(ctx context.Context) (conn *Conn, err error) {
 		return nil, err
 	}
 	this.SetConn(conn)
+	slog.Info("client connected", "name", *this.opt.name, "url", this.url)
 	go this.regist_topic()
 	err = conn.Serve()
 	return conn, err

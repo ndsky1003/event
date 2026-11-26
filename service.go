@@ -3,6 +3,7 @@ package event
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/ndsky1003/event/v2/coder"
@@ -27,11 +28,14 @@ type service struct {
 
 // addTopicLocked 记录注册关系，去重。必须在持 server.l 时调用。
 func (this *service) addTopicLocked(ts *topicSids) {
-	for _, x := range this.tps {
-		if x == ts {
-			return
-		}
+	if slices.Contains(this.tps, ts) {
+		return
 	}
+	// for _, x := range this.tps {
+	// 	if x == ts {
+	// 		return
+	// 	}
+	// }
 	this.tps = append(this.tps, ts)
 }
 
