@@ -79,12 +79,6 @@ type server_call struct {
 // targets 通常只有几个（一个 topic 的监听者数量），线性扫比塞一张 map 便宜。
 func (this *server_call) hasTarget(sid uint32) bool {
 	return slices.Contains(this.targets, sid)
-	// for _, x := range this.targets {
-	// 	if x == sid {
-	// 		return true
-	// 	}
-	// }
-	// return false
 }
 
 // pendingWrite 一条需要在锁外发出去的消息
@@ -176,6 +170,9 @@ func (this *server) listen(url string) {
 	}
 	slog.Info("event server listening", "url", url)
 
+	// tempDelay 记录 Accept 失败后的退避间隔：临时错误从 5ms 翻倍到 1s 封顶，
+	// 成功 Accept 一次就归零，与 net/http.Server 的退避策略一致。
+	var tempDelay time.Duration
 	for {
 		conn, err := listen.Accept()
 		if err != nil {
@@ -183,12 +180,31 @@ func (this *server) listen(url string) {
 			if this.closed.Load() {
 				return
 			}
-			slog.Error("accept", "err", err)
-			// 不是 Shutdown 引起的 Accept 错误（fd 耗尽、临时资源不足之类）：
-			// 原来这里是裸 continue，等于忙循环，一瞬间能刷出几十万行日志。
-			time.Sleep(100 * time.Millisecond)
-			continue
+			// listener 意外关闭（不是走 Shutdown），永久错误，重试没意义
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// 临时错误（EMFILE 之类）：指数退避，从 5ms 翻倍到 1s 封顶，
+			// 避免忙循环刷日志。原来的固定 100ms sleep 在持续错误时仍是每秒 10 条日志。
+			if _, ok := err.(net.Error); ok {
+				if tempDelay == 0 {
+					tempDelay = 5 * time.Millisecond
+				} else {
+					tempDelay *= 2
+				}
+				if maxDelay := time.Second; tempDelay > maxDelay {
+					tempDelay = maxDelay
+				}
+				slog.Error("accept", "err", err, "retry_in", tempDelay)
+				time.Sleep(tempDelay)
+				continue
+			}
+			// 其它非临时错误：直接退出，别在这里死循环
+			slog.Error("accept fatal", "err", err)
+			return
 		}
+		tempDelay = 0 // 成功 accept 说明资源已恢复，退避归零
+
 		this.connWg.Add(1)
 		go func() {
 			defer this.connWg.Done()

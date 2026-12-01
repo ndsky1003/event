@@ -43,7 +43,7 @@ type Msg struct {
 const (
 	// FlagWrapError bit0：是否包装错误。由发布者发送时设置，随消息贯穿
 	// 整条链路（远端监听者、服务端、发布者自身），统一决定各层是否包装错误。
-	FlagWrapError uint8 = 1 << 0
+	FlagWrapError uint8 = 1 << iota
 )
 
 // IsWrapError 判断 flag 是否要求包装错误。
