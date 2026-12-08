@@ -1,6 +1,9 @@
 package coder
 
 import (
+	"bytes"
+	"errors"
+	"io"
 	"reflect"
 	"testing"
 
@@ -199,6 +202,35 @@ func TestJSONBatchRoundtrip(t *testing.T) {
 		"结尾",
 	}
 	assertBatch(t, JSON, batch)
+}
+
+func TestJSONLengthPrefix(t *testing.T) {
+	wire, err := Encode(JSON, nil, "世界")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte("\x00\x00\x00\x08\"世界\"")
+	if !bytes.Equal(wire, want) {
+		t.Fatalf("encoded bytes = %x, want %x", wire, want)
+	}
+
+	for n := 0; n < len(wire); n++ {
+		var decoded string
+		if _, err := Decode(JSON, wire[:n], &decoded); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("Decode with %d bytes: got %v, want %v", n, err, io.ErrUnexpectedEOF)
+		}
+	}
+
+	var decoded []int
+	rest, err := Decode(JSON, []byte("\x00\x00\x00\x05[\n1\n]\x00\x00\x00\x04true"), &decoded)
+	if err != nil || !reflect.DeepEqual(decoded, []int{1}) {
+		t.Fatalf("multiline JSON decoded as %v, err = %v", decoded, err)
+	}
+	var next bool
+	rest, err = Decode(JSON, rest, &next)
+	if err != nil || !next || len(rest) != 0 {
+		t.Fatalf("next JSON decoded as %t, %d bytes left, err = %v", next, len(rest), err)
+	}
 }
 
 // ---- 断言工具 ----
