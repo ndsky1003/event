@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"sync"
@@ -23,26 +24,25 @@ const (
 const magic = 0xAA
 
 const (
-	// 帧格式：[magic 1 字节][flag 1 字节][body 长度 4 字节 BigEndian][body]
-	// 帧与帧背靠背相连，一帧最多占 2 个 iovec（hdr + body），由 net.Buffers 一次 writev 发出
-	frameHeaderSize = 1 + 1 + 4 //magic+flag+size
-	maxFrameSize    = 64 << 10  //64KB
-	// IOV_MAX = 1024，每帧最多 2 个 iovec，所以一批最多 512 帧
+	// 帧格式为 [magic 1 字节][flag 1 字节][body 长度 4 字节，大端序][body]。
+	frameHeaderSize = 1 + 1 + 4
+	maxFrameSize    = 64 << 10 // body 上限为 64 KiB。
+	// 每帧最多占两个 iovec，按 1024 个 iovec 控制一批的帧数。
 	maxBatchFrames = 512
 	sendChanSize   = 30
-	msgChanSize    = maxBatchFrames //最低得是这个值
+	msgChanSize    = maxBatchFrames // 接收队列容量按一个发送批次设置。
 )
 
-// Handler 处理收到的业务帧（flag_msg）的 body
+// Handler 处理收到的业务帧（flag_msg）的 body。
 type Handler interface {
 	HandleMsg(body []byte) error
 }
 
-// connOption Conn 这一层的参数，与 ClientOption/ServerOption 独立
+// connOption 配置连接层的心跳和读写超时。
 type connOption struct {
-	HeartInterval      *time.Duration // 看门狗周期；空闲超过它才发 PING
-	ReadTimeoutFactor  *float64       // 判死时限 = HeartInterval * 该系数，默认 2.2
-	WriteTimeoutFactor *float64       // 单次 writev 的上限 = HeartInterval * 该系数，默认 2.2
+	HeartInterval      *time.Duration // 写侧空闲达到该间隔时尝试发送 PING。
+	ReadTimeoutFactor  *float64       // 每次设置读 deadline 时使用 HeartInterval × 此系数，默认 2.2。
+	WriteTimeoutFactor *float64       // 每次设置写 deadline 时使用 HeartInterval × 此系数，默认 2.2。
 }
 
 func ConnOptions() *connOption {
@@ -95,8 +95,7 @@ func (this *connOption) merge(opt *connOption) {
 	}
 }
 
-// frame 一帧待发数据。hdr 内联（每帧一份，不能复用 scratch：帧会在 chan 和
-// net.Buffers 里排队，共享缓冲区会被后一帧覆盖）；body 直接引用调用方的字节，不复制。
+// frame 保存一帧待发数据。每帧持有独立的帧头，body 直接引用调用方的字节。
 type frame struct {
 	hdr  [frameHeaderSize]byte
 	body []byte
@@ -127,27 +126,26 @@ func (this *frame) Release() {
 type Conn struct {
 	conn net.Conn
 	r    *bufio.Reader
-	hbuf [frameHeaderSize]byte // 读侧帧头，只有 readPump 一个 goroutine 用
+	hbuf [frameHeaderSize]byte // 握手由 Read 使用，Serve 后由 readPump 独占。
 
 	handler Handler
 
-	heartInterval time.Duration
-	readTimeout   time.Duration
-	writeTimeout  time.Duration
+	heartInterval               time.Duration
+	readTimeout                 time.Duration
+	writeTimeout                time.Duration
+	readDeadlineRefreshInterval time.Duration
 
-	// 只有 writePump 这一个 goroutine 从 socket 写；其他 goroutine 一律通过 sendChan 投递。
-	// sendChan 永远不 close：close 会和生产者竞态，靠 ctx + closed 收尾。
+	// Serve 后只有 writePump 写 socket，其他 goroutine 通过 sendChan 投递。
+	// 关闭时通过 ctx 和 closed 通知生产者，sendChan 保持打开以避免并发投递 panic。
 	sendChan chan *frame
 	bufs     net.Buffers // writePump 专用，攒一批的 iovec 列表
 
-	// 收侧按序队列：readPump 只负责入队，由唯一的 msgWorker 顺序调用 Handler。
-	// 这样单条连接的消息仍然严格按序，同时慢 Handler 不会阻塞读泵和心跳。
+	// readPump 把业务帧入队，msgWorker 按顺序调用 Handler。
+	// Handler 处理过慢导致队列满时，readPump 返回错误并结束连接。
 	msgChan chan []byte
 
-	// nextDeadline / nextWriteDeadline 分别是 readPump、writePump 自己的检查点，
-	// 各自只有一个 goroutine 碰，不需要原子。
-	nextDeadline      time.Time
-	nextWriteDeadline time.Time
+	setReadDeadlineTime time.Time // 最近一次设置读 deadline 的时刻，由 Serve 初始化，readPump 更新。
+	nextWriteDeadline   time.Time // 当前底层写 deadline，由 writePump 独占。
 
 	closed atomic.Bool
 	ctx    context.Context
@@ -157,49 +155,60 @@ type Conn struct {
 	closeErr error
 }
 
+// New 创建连接并启动消息处理协程。读写泵由 Serve 启动。
 func New(ctx context.Context, conn net.Conn, handler Handler, opts ...*connOption) *Conn {
-	// 先铺默认值，再让调用方的 opts 覆盖（merge 只认非 nil 字段），
-	// 与 client.go / server.go 的写法保持一致；这样下面解引用不用再判 nil
+	// 先设置默认值，再用 opts 中非 nil 的字段覆盖。
 	const defaultHeartInterval = 5 * time.Second
 	opt := ConnOptions().
 		SetHeartInterval(defaultHeartInterval).
-		SetReadTimeoutFactor(2.2). // 允许丢 1 个心跳，并允许第 2 个晚到 20%
+		SetReadTimeoutFactor(2.2).
 		SetWriteTimeoutFactor(2.2).
 		merges(opts...)
 
 	if *opt.HeartInterval <= 0 {
 		slog.Warn("invalid heart interval, fallback to default", "got", *opt.HeartInterval, "default", defaultHeartInterval)
-		*opt.HeartInterval = defaultHeartInterval
+		opt.SetHeartInterval(defaultHeartInterval)
 	}
 
+	if *opt.ReadTimeoutFactor <= 0 || math.IsNaN(*opt.ReadTimeoutFactor) {
+		opt.SetReadTimeoutFactor(2.2)
+	}
+
+	if *opt.WriteTimeoutFactor <= 0 || math.IsNaN(*opt.WriteTimeoutFactor) {
+		opt.SetWriteTimeoutFactor(2.2)
+	}
+
+	heartInterval := *opt.HeartInterval
+	readTimeout := time.Duration(float64(heartInterval) * *opt.ReadTimeoutFactor)
+	// 跳过一次续期最多让出心跳间隔或读超时中较短者的十分之一。
+	const readDeadlineRefreshDivisor = 10
+
 	c := &Conn{
-		conn:          conn,
-		r:             bufio.NewReaderSize(conn, 16<<10),
-		handler:       handler,
-		heartInterval: *opt.HeartInterval,
-		readTimeout:   time.Duration(float64(*opt.HeartInterval) * *opt.ReadTimeoutFactor),
-		writeTimeout:  time.Duration(float64(*opt.HeartInterval) * *opt.WriteTimeoutFactor),
-		sendChan:      make(chan *frame, sendChanSize),
-		bufs:          make(net.Buffers, 0, maxBatchFrames*2),
-		msgChan:       make(chan []byte, msgChanSize),
+		conn:                        conn,
+		r:                           bufio.NewReaderSize(conn, 16<<10),
+		handler:                     handler,
+		heartInterval:               heartInterval,
+		readTimeout:                 readTimeout,
+		writeTimeout:                time.Duration(float64(heartInterval) * *opt.WriteTimeoutFactor),
+		readDeadlineRefreshInterval: min(heartInterval, readTimeout) / readDeadlineRefreshDivisor,
+		sendChan:                    make(chan *frame, sendChanSize),
+		bufs:                        make(net.Buffers, 0, maxBatchFrames*2),
+		msgChan:                     make(chan []byte, msgChanSize),
 	}
 	c.closed.Store(false)
 	c.ctx, c.cancel = context.WithCancel(ctx)
 
-	c.nextDeadline = time.Now().Add(c.readTimeout)
 	go c.msgWorker()
 	return c
 }
 
-// Close 主动关闭，幂等。要停连接请调它，不要只调 cancel——cancel 叫不醒阻塞中的 read。
+// Close 关闭底层连接并取消内部 context，可重复调用。
 func (this *Conn) Close() error {
 	return this.CloseWithError(ErrConnClosed)
 }
 
-// CloseWithError 关闭并记录原因，幂等；第一个非 nil 原因生效。
-// pump 异常退出时调它：cancel 叫醒 writePump，Conn.Close 叫醒阻塞中的 readPump。
-// 只有第一个调用者真正执行关闭并返回底层错误；后续调用是空操作，返回 nil，
-// 想知道连接为什么结束用 Err()。
+// CloseWithError 保留首次记录的关闭原因，err 为 nil 时使用 ErrConnClosed。
+// 只有取得关闭权的调用会取消 context、关闭底层连接并清理待发队列。
 func (this *Conn) CloseWithError(err error) error {
 	if err == nil {
 		err = ErrConnClosed
@@ -213,10 +222,19 @@ func (this *Conn) CloseWithError(err error) error {
 		return nil
 	}
 	this.cancel()
-	return this.conn.Close()
+	closeErr := this.conn.Close()
+	// Serve 尚未启动时，也要释放已入队的帧。
+	for {
+		select {
+		case f := <-this.sendChan:
+			f.Release()
+		default:
+			return closeErr
+		}
+	}
 }
 
-// Err 返回连接关闭的原因；未关闭返回 nil，主动 Close 返回 ErrConnClosed
+// Err 返回已记录的关闭原因。原因尚未记录时返回 nil。
 func (this *Conn) Err() error {
 	this.l.Lock()
 	defer this.l.Unlock()
@@ -227,14 +245,11 @@ func (this *Conn) IsClosed() bool {
 	return this.closed.Load()
 }
 
-// Serve 启动读写泵并阻塞到两者都退出，返回连接终止的原因。
-// 主动 Close 返回 ErrConnClosed；对端断连或超时返回包装后的底层错误。
+// Serve 设置首次读 deadline，启动读写泵并等待两者退出，返回已记录的关闭原因。
 func (this *Conn) Serve() error {
-	// 初始 read deadline：对端连上一个字节都不发，也能在 readTimeout 内被踢掉。
-	// 之后由 readPump 按检查点续期、writePump 的看门狗判死。
-	dl := time.Now().Add(this.readTimeout)
-	this.nextDeadline = dl
-	if err := this.conn.SetReadDeadline(dl); err != nil {
+	// 覆盖握手 Read 留下的 deadline，让首帧使用连接层的读超时。
+	this.setReadDeadlineTime = time.Now()
+	if err := this.conn.SetReadDeadline(this.setReadDeadlineTime.Add(this.readTimeout)); err != nil {
 		this.CloseWithError(fmt.Errorf("set read deadline: %w", err))
 		return this.Err()
 	}
@@ -264,9 +279,7 @@ func (this *Conn) SetHandler(h Handler) {
 	this.handler = h
 }
 
-// Write 把 datas 组成一帧/多帧并直接落盘，绕过 sendChan。
-// 只允许在 Serve() 之前用（握手）：那时 writePump 还没起，不存在并发写，
-// 也就不会和 this.bufs / sendChan 抢。
+// WriteToConn 在 Serve 前用于握手，将每个 data 编成一帧，在同一个写 deadline 下直接写入底层连接。
 func (this *Conn) WriteToConn(timeout time.Duration, datas ...[]byte) (err error) {
 	var bufs net.Buffers
 	frames := make([]*frame, 0, len(datas))
@@ -276,7 +289,7 @@ func (this *Conn) WriteToConn(timeout time.Duration, datas ...[]byte) (err error
 			for _, x := range frames {
 				x.Release()
 			}
-			// 参数非法（如超长帧）是可恢复的调用错误，不能把连接当致命故障关掉。
+			// 参数错误发生在写入前，连接仍可继续使用。
 			return err
 		}
 		frames = append(frames, f)
@@ -303,7 +316,7 @@ func (this *Conn) WriteToConn(timeout time.Duration, datas ...[]byte) (err error
 	return nil
 }
 
-// Read 直接读一帧。同样只允许在 Serve() 之前调用。
+// Read 在 Serve 前用于握手，在一个读 deadline 下读取一帧并返回 body。
 func (this *Conn) Read(timeout time.Duration) (body []byte, err error) {
 	if err = this.conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		return nil, fmt.Errorf("set read deadline: %w", err)
@@ -312,9 +325,7 @@ func (this *Conn) Read(timeout time.Duration) (body []byte, err error) {
 	return
 }
 
-// closedErr 返回连接关闭的原因，保证非 nil。
-// write 这类路径一定要拿到真错误：返回 nil 会让上层以为"已经发出去了"，
-// 而帧其实没进发送队列，属于静默丢数据。
+// closedErr 返回已记录的关闭原因，原因尚未记录时使用 ErrConnClosed。
 func (this *Conn) closedErr() error {
 	if err := this.Err(); err != nil {
 		return err
@@ -322,17 +333,15 @@ func (this *Conn) closedErr() error {
 	return ErrConnClosed
 }
 
-// Write 组帧并投递到 sendChan，供外部 goroutine（Emit 等）调用。
-// 通道满时阻塞，直到写出去、ctx 结束或连接关闭。
-// 返回只代表"已入队"，data 的所有权要等 writev 完成才真正交出去，
-// 调用方在此之前不能复用/归还 data。
-//
-// 入队成功即返回 nil，即使随后连接关闭、这帧最终没被 writePump 消费：
-// 连接关闭后 pending 会由上层（closeLocked / disconnect）统一结算，
-// 这里只负责"送没送进队列"，不做"有没有真的写出去"的保证。
+// Write 将业务帧加入发送队列。队列满时等待有空位或 context 取消。
+// 返回 nil 表示帧已入队，实际写入由 writePump 完成。
+// 帧直接引用 data，入队后调用方须在发送完成前保持 data 不变。
 func (this *Conn) Write(data []byte) error {
 	if this.closed.Load() {
 		return this.closedErr()
+	}
+	if err := this.ctx.Err(); err != nil {
+		return err
 	}
 	f, err := newFrame(flag_msg, data)
 	if err != nil {
@@ -347,11 +356,13 @@ func (this *Conn) Write(data []byte) error {
 	}
 }
 
-// TryWrite 非阻塞投递。通道满就返回 false，由调用方决定丢弃还是报错。
-// pong 和 writePump 的心跳必须走这里：它们本身就在 writePump/readPump 里，
-// 用阻塞的 Write 会自己等自己，直接死锁。
+// TryWrite 尝试非阻塞入队，返回 true 表示帧已入队。data 的使用约束与 Write 相同。
+// PING 和 PONG 使用此方法，避免读写泵等待队列腾出空位。
 func (this *Conn) TryWrite(flag byte, data []byte) bool {
 	if this.closed.Load() {
+		return false
+	}
+	if err := this.ctx.Err(); err != nil {
 		return false
 	}
 	f, err := newFrame(flag, data)
@@ -367,8 +378,7 @@ func (this *Conn) TryWrite(flag byte, data []byte) bool {
 	}
 }
 
-// writeBatch 把一批帧拼成 net.Buffers，一次 writev 发出。
-// 只能由 writePump 调用（this.bufs 无锁）。
+// writeBatch 由 writePump 独占调用，使用 net.Buffers 将一批帧写入底层连接。
 func (this *Conn) writeBatch(frames []*frame) error {
 	if len(frames) == 0 {
 		return nil
@@ -381,11 +391,8 @@ func (this *Conn) writeBatch(frames []*frame) error {
 		}
 	}
 
-	// 写 deadline 是兜底：对端已死时 writev 会卡在 TCP 重传里，
-	// 没有它 writePump 能挂几分钟，readPump 也一起挂死。
-	// 但和读侧一样不能每批都设：拿 fd 锁 + 起停 timer 在热路径上是白扔的开销，
-	// 实测 8 发布者 × 4 监听者场景下每秒约 20 万次 SetWriteDeadline。
-	// 预算快用尽才续期，这样任何一次 writev 至少还剩 writeTimeout/4 的额度。
+	// 写 deadline 限制底层写入的阻塞时间。首次写入时覆盖握手留下的期限。
+	// 剩余额度不足 writeTimeout/4 时才续期，减少 fd 加锁和定时器操作。
 	now := time.Now()
 	if this.nextWriteDeadline.IsZero() || now.After(this.nextWriteDeadline.Add(-this.writeTimeout/4)) {
 		this.nextWriteDeadline = now.Add(this.writeTimeout)
@@ -394,18 +401,17 @@ func (this *Conn) writeBatch(frames []*frame) error {
 		}
 	}
 
-	// 必须传 this.conn，不能传 this：
-	// *net.TCPConn 实现了 buffersWriter 才会走 writev，*Conn 没实现会退化成逐个 Write。
-	// 另外 WriteTo 会消费它拿到的那个 slice header，所以转一个临时值出去，保住 this.bufs。
+	// 直接传底层连接，让 net.Buffers 在支持的连接上使用 writev。
+	// WriteTo 会消费切片，复制切片头可以保留 this.bufs 供下一批复用。
 	bufs := this.bufs
 	if _, err := bufs.WriteTo(this.conn); err != nil {
-		// writev 部分写后出错，字节流已经错位，这条连接只能关掉
+		// 写入可能已发送部分帧。将错误交给 writePump 的调用方关闭连接。
 		return fmt.Errorf("writev %d frames: %w", len(frames), err)
 	}
 	return nil
 }
 
-// read 读一帧。固定 6 字节头（magic+flag+size），一次 ReadFull 就能拿到。
+// read 先读满 6 字节帧头，再按帧头声明的长度读满 body。
 func (this *Conn) read() (flag byte, body []byte, err error) {
 	if _, err = io.ReadFull(this.r, this.hbuf[:]); err != nil {
 		return
@@ -421,38 +427,32 @@ func (this *Conn) read() (flag byte, body []byte, err error) {
 		return
 	}
 	if size == 0 {
-		// PING / PONG 帧只有 6 字节头
+		// PING 和 PONG 发送空 body。
 		return
 	}
 	body = make([]byte, size)
-	// 别想着省这次分配：bufio 那一跳 copy + 这次 make 合计约 30ns/帧，
-	// 实测换成每连接复用缓冲（连正确性问题一起忽略）端到端 QPS 变化 -0.5%~+1.8%，
-	// 全在 4% 的噪声底里。而 bufio 本身不能去：去掉它每帧多 2 次 syscall，吞吐掉 10%~16%。
+	// 业务帧可能排队等待处理，因此每帧持有独立的 body。
+	// bufio.Reader 合并底层读取，避免帧头和帧体各触发一次 syscall。
 	_, err = io.ReadFull(this.r, body)
 	return
 }
 
-// ping 由 writePump 的 pingTimer 调用（只有空闲时才会触发），非阻塞投递
+// ping 由写侧定时器触发，以非阻塞方式尝试发送 PING。
 func (this *Conn) ping() {
 	if !this.TryWrite(flag_ping, nil) {
-		// 通道里还排着数据，说明连接本来就活跃，这个周期跳过 PING 是安全的
 		slog.Warn("ping", "err", "send buffer full, skip ping")
 	}
 }
 
-// pong 由 readPump 调用。丢弃 PONG 是安全的：对方下个周期会重试 PING，
-// 或者对方发业务数据时也会刷新活跃状态，所以不应该因此关连接。
+// pong 尝试把 PONG 加入发送队列。入队失败时记录日志，读泵继续处理接收的数据。
 func (this *Conn) pong() {
 	if !this.TryWrite(flag_pong, nil) {
 		slog.Warn("pong", "err", "send pong buffer full")
 	}
 }
 
-// writePump 负责将 sendChan 中的数据写入连接，并维护心跳。
-// 判死不在这里做：readPump 的 read deadline 是唯一判死手段（对端静默时 read 超时）。
-// pingTimer 每次成功写出后重置，只有真正空闲才发 PING。它是相对计时，
-// 不受 ticker 抖动影响——用"now-lastWrite >= heartInterval"这种时长比较，
-// 实测会因为 149.9998ms 这种抖动少 0.2 微秒而跳过 PING，把活连接判死。
+// writePump 批量写入发送队列中的帧，每次成功写入后重置空闲计时器。
+// 空闲计时器到期时尝试发送 PING。接收方向静默由 readPump 的读 deadline 检测。
 func (this *Conn) writePump() (err error) {
 	pingTimer := time.NewTimer(this.heartInterval)
 	defer pingTimer.Stop()
@@ -461,15 +461,6 @@ func (this *Conn) writePump() (err error) {
 	defer func() {
 		for _, f := range batch {
 			f.Release()
-		}
-	loop:
-		for {
-			select {
-			case f := <-this.sendChan:
-				f.Release()
-			default:
-				break loop
-			}
 		}
 	}()
 
@@ -480,14 +471,12 @@ func (this *Conn) writePump() (err error) {
 			return this.ctx.Err()
 		case f = <-this.sendChan:
 		case <-pingTimer.C:
-			// ping 走 TryWrite：writePump 自己是 sendChan 唯一的消费者，
-			// 用阻塞的 Write 会自己等自己。通道满就跳过这个周期。
 			this.ping()
 			pingTimer.Reset(this.heartInterval)
 			continue
 		}
 
-		// 拿到一帧后非阻塞排空，攒成一批；通道空了就立刻发，低负载下不会为了攒包憋延迟
+		// 只收集当前可取的帧，队列暂空或批次已满时立即写入。
 		batch = append(batch, f)
 	drain:
 		for len(batch) < maxBatchFrames {
@@ -507,7 +496,7 @@ func (this *Conn) writePump() (err error) {
 		}
 		batch = batch[:0]
 
-		// 刚写过数据，连接活跃，把 PING 推后一个周期
+		// 从本批写入完成时重新计算发送空闲时间。
 		if !pingTimer.Stop() {
 			select {
 			case <-pingTimer.C:
@@ -518,23 +507,23 @@ func (this *Conn) writePump() (err error) {
 	}
 }
 
-// readPump 负责从连接读取数据。
-// deadline 不在每帧刷新：那在热路径上是白扔的开销（拿 fd 锁 + 起停 timer）。
-// 改成只在预算快用尽时续期，调用次数从"每帧一次"降到"每个 heartInterval 一次"。
+// readPump 逐帧读取。相邻两次设置读 deadline 至少间隔 readDeadlineRefreshInterval。
+// 窗口内沿用已有 deadline，因此部分帧后的静默额度会比 readTimeout 少至多一个续期窗口。
 func (this *Conn) readPump() error {
 	for {
-		now := time.Now()
-		if now.After(this.nextDeadline.Add(-this.heartInterval)) {
-			this.nextDeadline = now.Add(this.readTimeout)
-			if err := this.conn.SetReadDeadline(this.nextDeadline); err != nil {
+		if err := this.ctx.Err(); err != nil {
+			return err
+		}
+		if time.Since(this.setReadDeadlineTime) >= this.readDeadlineRefreshInterval {
+			this.setReadDeadlineTime = time.Now()
+			if err := this.conn.SetReadDeadline(this.setReadDeadlineTime.Add(this.readTimeout)); err != nil {
 				return fmt.Errorf("set read deadline: %w", err)
 			}
 		}
 
 		flag, body, err := this.read()
 		if err != nil {
-			// 对端静默超时（read deadline 到期）单独包装成"判死"文案，
-			// 便于与对端正常断开（EOF）/ 异常断开（reset）区分；底层错误用 %w 保留。
+			// 分开报告读超时与其他读错误，并保留底层错误。
 			if os.IsTimeout(err) {
 				return fmt.Errorf("peer silent: %w", err)
 			}
@@ -553,19 +542,17 @@ func (this *Conn) readPump() error {
 				}
 			}
 		case flag_ping:
-			// 收到 PING，回复 PONG
 			this.pong()
 		case flag_pong:
-			// 收到 PONG，仅表示对方活着，无需操作
+			// PONG 走常规读超时路径，无需回复。
 		default:
 			return fmt.Errorf("unknown flag: %d", flag)
 		}
 	}
 }
 
-// msgWorker 是每条连接唯一的业务帧消费者，保证 Handler 严格按收包顺序串行执行。
-// readPump 只入队，慢 Handler 不会阻塞读泵，因此心跳和 Close 都不受影响。
-// 连接关闭后先把队列里已经收到的帧处理完再退出。
+// msgWorker 按收包顺序串行调用 Handler。
+// 收到取消信号后继续取出已排队的帧，队列暂空时退出。
 func (this *Conn) msgWorker() {
 	for {
 		select {
