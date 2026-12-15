@@ -98,6 +98,46 @@ func listenerCount(srv *server) int {
 	return n
 }
 
+func TestDisconnectRemovesEmptyTopics(t *testing.T) {
+	addr, srv := startServer(t)
+	const exactName = "itest.topic-cleanup"
+	const regexName = `/^itest\.topic-cleanup$/`
+	var subscribers []*Client
+	for range 2 {
+		c := Dial(addr)
+		t.Cleanup(func() { _ = c.Close() })
+		if err := c.On(exactName, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.On(regexName, func([]string) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		waitForRegistration(t, c)
+		subscribers = append(subscribers, c)
+	}
+
+	_ = subscribers[0].Close()
+	waitFor(t, 5*time.Second, "第一个订阅者断开", func() bool { return serviceCount(srv) == 1 })
+	srv.l.Lock()
+	exact, regex := srv.exact[exactName], srv.regs[regexName]
+	exactSurvived := exact != nil && len(exact.sids) == 1
+	regexSurvived := regex != nil && len(regex.sids) == 1
+	srv.l.Unlock()
+	if !exactSurvived || !regexSurvived {
+		t.Fatalf("仍有订阅者的 topic 应保留，普通=%t，正则=%t", exactSurvived, regexSurvived)
+	}
+
+	_ = subscribers[1].Close()
+	waitFor(t, 5*time.Second, "最后一个订阅者断开", func() bool { return serviceCount(srv) == 0 })
+	srv.l.Lock()
+	_, hasExact := srv.exact[exactName]
+	_, hasRegex := srv.regs[regexName]
+	srv.l.Unlock()
+	if hasExact || hasRegex {
+		t.Fatalf("空 topic 应移除，普通仍存在=%t，正则仍存在=%t", hasExact, hasRegex)
+	}
+}
+
 func TestEmitOnRoundTrip(t *testing.T) {
 	addr, _ := startServer(t, ServerOptions().SetHeartInterval(time.Second))
 	c := Dial(addr, ClientOptions().
@@ -869,6 +909,58 @@ func TestClientCloseStopsReconnect(t *testing.T) {
 	// Close 之后 Emit 必须明确报错，而不是静默成功
 	if err := c.Emit("itest.after-close"); err == nil {
 		t.Fatal("Close 之后 Emit 应该报错")
+	}
+}
+
+func TestRegistrationAckBeforeDisconnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{ctx: ctx, cancel: cancel, opt: ClientOptions().SetCoderType(coder.Msgp), pending: make(map[uint64]pendingCall)}
+	t.Cleanup(func() { _ = c.Close() })
+	socket, peer := net.Pipe()
+	defer peer.Close()
+	original := New(ctx, socket, c)
+	defer original.Close()
+	c.conn = original
+	tp, err := topic.New("itest.registration-ack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := &topicEntry{tp: tp}
+	c.topics = []*topicEntry{entry}
+
+	done := make(chan error, 1)
+	c.rwl.Lock()
+	go func() { done <- c.regist_topic_one(entry) }()
+	var ack msg.Msg
+	select {
+	case f := <-original.sendChan:
+		_, err = coder.Decode(coder.Msgp, f.body, &ack)
+		f.Release()
+	case <-time.After(time.Second):
+		err = errors.New("registration request was not sent")
+	}
+	if err != nil {
+		c.rwl.Unlock()
+		t.Fatal(err)
+	}
+	c.resolve(&ack)
+	// 在注册协程能写入成功状态前，完成断线清理。
+	c.l.Lock()
+	c.conn = nil
+	c.stopLocked(ErrConnClosed)
+	c.l.Unlock()
+	c.rwl.Unlock()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrClient) {
+			t.Fatalf("expected ErrClient after disconnect, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("registration did not finish")
+	}
+	if tp.IsRegistSuccess {
+		t.Fatal("stale acknowledgement marked the topic as registered")
 	}
 }
 

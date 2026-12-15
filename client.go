@@ -377,16 +377,6 @@ func (this *Client) func_call(conn *Conn, req *msg.Msg) {
 	}
 }
 
-// Write 编码并发送一条消息。消息框架固定用 coder.Msgp（与服务端一致），
-// 事件参数才走 Msg.Coder 声明的编码。失败只返回错误，连接收尾交给 Serve 的收尾流程。
-func (this *Client) Write(m *msg.Msg) error {
-	var c *Conn
-	this.l.Lock()
-	c = this.conn
-	this.l.Unlock()
-	return writeClientMessage(c, m)
-}
-
 func writeClientMessage(c *Conn, m *msg.Msg) error {
 	if c == nil {
 		return fmt.Errorf("%w client connection is nil", ErrClient)
@@ -449,9 +439,10 @@ func (this *Client) regist_topic_one(topic *topicEntry) error {
 	defer this.rwl.Unlock()
 	this.l.Lock()
 	defer this.l.Unlock()
-	if call.conn == this.conn {
-		tp.IsRegistSuccess = true
+	if call.conn != this.conn {
+		return fmt.Errorf("%w, emit_on:[%v] connection changed before registration was recorded", ErrClient, name)
 	}
+	tp.IsRegistSuccess = true
 	return nil
 }
 

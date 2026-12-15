@@ -340,9 +340,18 @@ func (this *server) closeLocked(sid uint32, isCloseSon bool) (writes []pendingWr
 	}
 	delete(this.services, sid)
 
-	// 只摘自己注册过的 topic，不用遍历整个 exact/regs
+	// 只处理这条连接注册过的 topic，最后一个订阅者离开时移除索引条目。
 	for _, ts := range s.tps {
 		delete(ts.sids, sid)
+		if len(ts.sids) != 0 {
+			continue
+		}
+		name := ts.tp.GetEventName()
+		if ts.tp.IsReg {
+			delete(this.regs, name)
+		} else {
+			delete(this.exact, name)
+		}
 	}
 	s.tps = nil
 

@@ -71,24 +71,31 @@ func (this *Client) Builder() *builder {
 }
 
 // On 在本地添加回调，由后台任务向服务端注册 topic。
+// 回调必须使用固定参数列表。
 // 正则 topic 的回调首参必须是 []string，用于接收正则匹配结果。
 func (this *Client) On(t eventname.T, Func any) error {
 	if t == "" {
 		return errors.New("eventname must not empty")
 	}
-	rt := reflect.TypeOf(Func)
-	if rt.Kind() != reflect.Func {
+	rv := reflect.ValueOf(Func)
+	if !rv.IsValid() {
+		return errors.New("regist func is nil")
+	}
+	if rv.Kind() != reflect.Func {
 		return errors.New("on a not func")
 	}
+	if rv.IsNil() {
+		return errors.New("regist func is nil")
+	}
+	rt := rv.Type()
 	if rt.NumOut() != 1 {
 		return errors.New("on regist func must has 1 return value")
 	}
 	if rt.Out(0) != errType {
 		return errors.New("on regist func must has 1 return value of error")
 	}
-	rv := reflect.ValueOf(Func)
-	if !rv.IsValid() {
-		return errors.New("regist func is nil")
+	if rt.IsVariadic() {
+		return errors.New("variadic callbacks are not supported")
 	}
 	inCount := rt.NumIn()
 	length := inCount
