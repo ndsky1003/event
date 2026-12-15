@@ -7,14 +7,17 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ndsky1003/event/v2/coder"
 	"github.com/ndsky1003/event/v2/eventname"
 	"github.com/ndsky1003/event/v2/msg"
 	"github.com/ndsky1003/event/v2/msgtype"
+	"github.com/ndsky1003/event/v2/topic"
 )
 
 // 端到端集成测试：走真实的 TCP + 新帧格式 + coder（默认 msgpack）。
@@ -65,6 +68,20 @@ func isConnected(c *Client) bool {
 	c.l.Lock()
 	defer c.l.Unlock()
 	return c.conn != nil
+}
+
+func waitForRegistration(t *testing.T, c *Client) {
+	t.Helper()
+	waitFor(t, 5*time.Second, "服务端确认订阅", func() bool {
+		c.rwl.RLock()
+		defer c.rwl.RUnlock()
+		for _, entry := range c.topics {
+			if !entry.tp.IsRegistSuccess {
+				return false
+			}
+		}
+		return isConnected(c)
+	})
 }
 
 // listenerCount 必须持锁读：server.on() 在锁内写 exact / regs
@@ -174,6 +191,16 @@ func TestRegexTopic(t *testing.T) {
 	t.Fatalf("正则 topic 没有命中，lastErr=%v", lastErr)
 }
 
+func TestOnRejectsSingleSlashTopic(t *testing.T) {
+	var c Client
+	if err := c.On("/", func([]string) error { return nil }); err == nil {
+		t.Fatal("单个斜杠应返回正则 topic 格式错误")
+	}
+	if len(c.topics) != 0 {
+		t.Fatal("无效 topic 不应加入本地订阅")
+	}
+}
+
 // 空闲连接必须靠传输层心跳活下来，不能被判死
 func TestIdleConnSurvivesHeartbeat(t *testing.T) {
 	addr, _ := startServer(t,
@@ -227,9 +254,10 @@ func TestReconnectAndReregister(t *testing.T) {
 	c.On("itest.reconn", func(s string) error { got <- s; return nil })
 
 	waitFor(t, 3*time.Second, "首条连接建立", func() bool { return serviceCount(srv) == 1 })
-	waitFor(t, 3*time.Second, "topic 注册成功", func() bool {
-		return c.Emit("itest.reconn", "before") == nil
-	})
+	waitForRegistration(t, c)
+	if err := c.Emit("itest.reconn", "before"); err != nil {
+		t.Fatal(err)
+	}
 	// 消费断线前那条 "before"，避免残留被误判成重连后的送达
 	select {
 	case v := <-got:
@@ -372,7 +400,7 @@ func TestUnixSocketClientBeforeServer(t *testing.T) {
 	t.Cleanup(func() { os.Remove(sock) })
 	addr := "unix://" + sock
 
-	// 客户端先启动：socket 文件还不存在，Dial 是异步的，On 会阻塞在注册重试上
+	// socket 文件尚不存在，On 应在服务端启动前返回。
 	c := Dial(addr, ClientOptions().SetHeartInterval(time.Second).SetCheckInterval(100*time.Millisecond))
 	defer c.Close()
 
@@ -382,8 +410,14 @@ func TestUnixSocketClientBeforeServer(t *testing.T) {
 		onDone <- c.On("uds.cbs", func(s string) error { got <- s; return nil })
 	}()
 
-	// 让客户端先失败几轮（此时服务端还没起）
-	time.Sleep(300 * time.Millisecond)
+	select {
+	case err := <-onDone:
+		if err != nil {
+			t.Fatalf("On 失败: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("离线时 On 阻塞")
+	}
 
 	// 服务端后启动
 	srv := NewServer(ServerOptions().SetHeartInterval(time.Second))
@@ -393,16 +427,6 @@ func TestUnixSocketClientBeforeServer(t *testing.T) {
 			t.Logf("Shutdown: %v", err)
 		}
 	})
-
-	// On 应该在服务端启动后（重连 + 注册成功）返回
-	select {
-	case err := <-onDone:
-		if err != nil {
-			t.Fatalf("On 失败: %v", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("On 没有在服务端启动后返回")
-	}
 
 	// 事件应该送达
 	waitFor(t, 5*time.Second, "事件送达", func() bool {
@@ -428,6 +452,7 @@ func measureEmitRoundTrip(t *testing.T, addr string) time.Duration {
 	if err := c.On("bench.topic", func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
+	waitForRegistration(t, c)
 	// 预热：让连接稳定、缓冲热起来
 	for i := 0; i < 200; i++ {
 		if err := c.Emit("bench.topic"); err != nil {
@@ -477,6 +502,7 @@ func TestEmitBatch(t *testing.T) {
 	if err := c.On("batch.test", func(s string) error { got <- s; return nil }); err != nil {
 		t.Fatal(err)
 	}
+	waitForRegistration(t, c)
 
 	const n = 100
 	argsList := make([][]any, n)
@@ -506,6 +532,7 @@ func TestEmitBatchFaster(t *testing.T) {
 	if err := c.On("batch.faster", func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
+	waitForRegistration(t, c)
 	// 预热
 	for i := 0; i < 100; i++ {
 		if err := c.Emit("batch.faster"); err != nil {
@@ -614,6 +641,7 @@ func TestDispatchFailureReleasesPending(t *testing.T) {
 	defer pub.Close()
 
 	waitFor(t, 5*time.Second, "监听者注册", func() bool { return listenerCount(srv) > 0 })
+	waitFor(t, 5*time.Second, "发布者连接", func() bool { return isConnected(pub) })
 
 	srv.l.Lock()
 	var ts *topicSids
@@ -641,11 +669,7 @@ func TestDispatchFailureReleasesPending(t *testing.T) {
 	t.Logf("投递失败快速返回：耗时=%v err=%v", cost.Round(time.Millisecond), err)
 }
 
-// On 之后立刻 Emit，事件必须送达。
-// 修复前 On 用 go regist_topic()，注册帧和紧随其后的 Emit 是两条并发消息，
-// Emit 可能先到服务端 —— 那时 topic 还没注册，这次 Emit 变成"无人监听"，
-// 不报错也不送达，事件静默丢失。
-func TestOnThenEmitIsNotLost(t *testing.T) {
+func TestAsyncOnRegistersForAnotherClient(t *testing.T) {
 	addr, _ := startServer(t, ServerOptions().SetHeartInterval(time.Second))
 
 	pub := Dial(addr, ClientOptions().SetName("pub-order").SetCheckInterval(200*time.Millisecond))
@@ -659,14 +683,15 @@ func TestOnThenEmitIsNotLost(t *testing.T) {
 			SetName(fmt.Sprintf("sub-order-%d", i)).
 			SetHeartInterval(time.Second).
 			SetCheckInterval(10*time.Second))
-		// Dial 是异步的，先等连接起来；否则 On 只会把 topic 记在本地，
-		// 要等 connect 成功才上报，测的就不是顺序问题了
+		t.Cleanup(func() { sub.Close() })
 		waitFor(t, 5*time.Second, "监听者连接", func() bool { return isConnected(sub) })
-		sub.On(en, func(s string) error {
+		if err := sub.On(en, func(s string) error {
 			got <- s
 			return nil
-		})
-		// 关键：On 之后不做任何等待，直接 Emit
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitForRegistration(t, sub)
 		if err := pub.Emit(en, "x"); err != nil {
 			t.Fatalf("第 %d 轮 Emit 报错: %v", i+1, err)
 		}
@@ -676,8 +701,7 @@ func TestOnThenEmitIsNotLost(t *testing.T) {
 				t.Fatalf("第 %d 轮参数不对: %q", i+1, v)
 			}
 		case <-time.After(10 * time.Second):
-			sub.Close()
-			t.Fatalf("第 %d 轮事件丢失：On 之后立刻 Emit 没有送达", i+1)
+			t.Fatalf("第 %d 轮事件丢失：注册确认后 Emit 没有送达", i+1)
 		}
 		sub.Close()
 	}
@@ -695,7 +719,8 @@ func TestListenerDeathReleasesPending(t *testing.T) {
 	sub := Dial(addr, ClientOptions().
 		SetName("slow-sub").
 		SetHeartInterval(time.Second).
-		SetCheckInterval(10*time.Second))
+		SetCheckInterval(100*time.Millisecond))
+	defer sub.Close()
 	sub.On("itest.slow", func() error {
 		close(started)
 		time.Sleep(30 * time.Second) // 永远不回包
@@ -847,6 +872,79 @@ func TestClientCloseStopsReconnect(t *testing.T) {
 	}
 }
 
+func TestCallbackRepliesOnReceivingConnection(t *testing.T) {
+	for _, name := range []string{"return", "panic"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c := &Client{}
+
+			socket, peer := net.Pipe()
+			defer peer.Close()
+			original := New(ctx, socket, c)
+			defer original.Close()
+			c.conn = original
+
+			started, release := make(chan struct{}), make(chan struct{})
+			tp, err := topic.New("itest.callback-reply")
+			if err != nil {
+				t.Fatal(err)
+			}
+			callback := func() error {
+				close(started)
+				<-release
+				if name == "panic" {
+					panic("callback failed")
+				}
+				return nil
+			}
+			c.topics = []*topicEntry{{tp: tp, methods: []*method{{function: reflect.ValueOf(callback)}}}}
+			body, err := coder.Encode(coder.Msgp, nil, &msg.Msg{
+				T: msgtype.Req, Seq: 42, EventName: tp.GetEventName(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			original.dispatchMsg(body)
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				close(release)
+				t.Fatal("回调没有开始")
+			}
+
+			newSocket, newPeer := net.Pipe()
+			defer newPeer.Close()
+			replacement := New(ctx, newSocket, nil)
+			defer replacement.Close()
+			// 保留旧连接，直接观察响应进了哪条连接的发送队列。
+			c.rwl.Lock()
+			c.l.Lock()
+			c.conn = replacement
+			c.l.Unlock()
+			c.rwl.Unlock()
+			close(release)
+
+			select {
+			case f := <-original.sendChan:
+				defer f.Release()
+				var reply msg.Msg
+				if _, err := coder.Decode(coder.Msgp, f.body, &reply); err != nil {
+					t.Fatal(err)
+				}
+				if reply.Seq != 42 || reply.T != msgtype.Res || (reply.Err != "") != (name == "panic") {
+					t.Fatalf("收到意外响应: %+v", reply)
+				}
+			case f := <-replacement.sendChan:
+				f.Release()
+				t.Fatal("旧回调响应进入了新连接的发送队列")
+			case <-time.After(time.Second):
+				t.Fatal("没有收到回调响应")
+			}
+		})
+	}
+}
+
 // 同一个监听者被结算两次（比如先收到 Res，之后连接又断了触发断线收尾），
 // 计数不能被减两次：uint64 下溢成天文数字后，pending 再也等不到 0，
 // 只能靠 Timeout 收尾，发布者白等。
@@ -878,6 +976,8 @@ func TestSettleIsIdempotent(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		srv.settle(subSID, "dup-sub", &msg.Msg{T: msgtype.Res, Seq: 999})
 	}
+	// 重连后的 sid 不属于该请求的投递目标，不能占用剩余监听者的响应名额。
+	srv.settle(999997, "reconnected-sub", &msg.Msg{T: msgtype.Res, Seq: 999})
 
 	srv.l.Lock()
 	left := sc.serverReqCount
@@ -904,7 +1004,8 @@ func TestListenerDeathReleasesManyPending(t *testing.T) {
 	sub := Dial(addr, ClientOptions().
 		SetName("slow-many").
 		SetHeartInterval(time.Second).
-		SetCheckInterval(10*time.Second))
+		SetCheckInterval(100*time.Millisecond))
+	defer sub.Close()
 	sub.On("itest.manyslow", func(i int) error {
 		blocked <- struct{}{}
 		time.Sleep(30 * time.Second)
@@ -1004,6 +1105,8 @@ func TestServerShutdown(t *testing.T) {
 	defer pub.Close()
 
 	waitFor(t, 10*time.Second, "两条连接就绪", func() bool { return serviceCount(srv) == 2 })
+	waitFor(t, 5*time.Second, "发布者连接", func() bool { return isConnected(pub) })
+	waitForRegistration(t, sub)
 	if err := pub.Emit("itest.shutdown"); err != nil {
 		t.Fatalf("Shutdown 前链路不通: %v", err)
 	}

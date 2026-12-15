@@ -399,9 +399,7 @@ func writeClientMessage(c *Conn, m *msg.Msg) error {
 
 }
 
-// regist_topic 把 On 注册的 topic 上报给服务端，失败则隔 2s 重试直到全部成功。
-// 它同步阻塞 On，保证 On 返回时 topic 已在服务端就位，紧随其后的 Emit 不会落空。
-// Close 之后退出：循环和重试等待都检查 ctx.Done，避免服务器不可达时 On 永久阻塞。
+// regist_topic 在后台上报 topic。tp 为 nil 时上报当前所有未确认的订阅。
 func (this *Client) regist_topic(tp *topicEntry) {
 	if tp == nil { //regist_all
 		this.rwl.Lock()

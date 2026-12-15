@@ -70,8 +70,8 @@ func (this *Client) Builder() *builder {
 	return &builder{client: this}
 }
 
-// 监听事件
-// if t is reg , first param must the value of reg.FindStringSubmatch(et)
+// On 在本地添加回调，由后台任务向服务端注册 topic。
+// 正则 topic 的回调首参必须是 []string，用于接收正则匹配结果。
 func (this *Client) On(t eventname.T, Func any) error {
 	if t == "" {
 		return errors.New("eventname must not empty")

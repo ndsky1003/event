@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -135,14 +134,12 @@ func (this *server) Listen(url string) {
 // Close 时自动 unlink socket 文件，避免重启后 bind: address already in use。
 func listenAddr(addr string) (net.Listener, error) {
 	if path, ok := strings.CutPrefix(addr, "unix://"); ok {
-		// 清理上次进程崩溃残留的 socket 文件
-		_ = os.Remove(path)
 		l, err := net.Listen("unix", path)
 		if err != nil {
 			return nil, err
 		}
 		if ul, ok := l.(*net.UnixListener); ok {
-			ul.SetUnlinkOnClose(true)
+			ul.SetUnlinkOnClose(true) //正常close的时候会删除socket文件
 		}
 		return l, nil
 	}

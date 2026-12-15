@@ -1,6 +1,7 @@
 package topic
 
 import (
+	"errors"
 	"regexp"
 
 	"github.com/ndsky1003/event/v2/eventname"
@@ -19,6 +20,9 @@ func New(et eventname.T) (t *Topic, err error) {
 		var r *regexp.Regexp
 		str := string(et)
 		length := len(str)
+		if length < 2 {
+			return nil, errors.New("regex topic requires opening and closing '/'")
+		}
 		r, err = regexp.Compile(str[1 : length-1])
 		if err != nil {
 			return

@@ -111,7 +111,7 @@ if err := srv.Shutdown(); err != nil {
 ### 客户端
 
 - `event.Dial(url string, opts ...*ClientOption) *Client` — 创建客户端，内置自动重连（拨号/握手失败时指数退避）与心跳。`Dial` 是异步的，返回时连接可能还没建立。
-- `On(t eventname.T, Func any) error` — 注册监听。连接未就绪时会同步阻塞到注册成功（保证 `On` 之后紧跟的 `Emit` 不丢）；`Close` 会打断这个阻塞。
+- `On(t eventname.T, Func any) error` — 向本地添加回调，由后台任务向服务端注册。离线时添加的订阅会在连上后注册。
 - `Emit(en eventname.T, args ...any) error` — 发布，等所有监听者返回。
 - `EmitAsync(en eventname.T, args ...any) *Call` — 异步发布。
 - `EmitSomeOne(en eventname.T, args ...any) error` — 发布，随机选一个监听者投递（其余监听者不执行），等它返回。
@@ -264,7 +264,7 @@ QPS = 在途并发数 / 单条往返延迟
 ## 事件匹配
 
 - 普通 topic：精确匹配，如 `"db_op"`。
-- 正则 topic：用 `/.../` 包裹正则，如 `/db_[a-z]+/`。回调第一个参数固定为 `[]string`（即 `regexp.FindStringSubmatch` 的结果）。
+- 正则 topic：用 `/.../` 包裹正则，如 `/db_[a-z]+/`。单个 `/` 会返回格式错误。回调第一个参数固定为 `[]string`（即 `regexp.FindStringSubmatch` 的结果）。
 
 事件名类型是 `eventname.T`（`type T string`），字符串字面量可直接传入，`string` 变量需显式转换。
 
@@ -306,12 +306,11 @@ err = client.Builder().
 ## 注意事项
 
 - **断线自动重连**：客户端 `Dial` 后会自动重连；拨号/握手失败时按 `SetCheckInterval` 指数退避（默认 2s 起步、翻倍到 32s 封顶），连接成功建立过则退避归零。
-- **`On` 会阻塞到注册成功**：连接没起来时 `On` 同步阻塞（隔 2s 重试），保证 `On` 返回后紧跟的 `Emit` 不丢；`Close` 会打断阻塞让 `On` 返回。
+- **订阅生效时间**：`On` 返回表示本地回调已登记。服务端完成注册后才会向该订阅者投递事件。在这之前，即使用同一个客户端立即发布，也可能错过事件。
 - 事件参数默认经 msgpack 反射编码，具体类型（结构体/切片/基本类型等）开箱即用，无需注册。但**接口（`interface{}`）参数会丢失具体类型**（如整数 `42` 可能解成 `int8`），请使用具体类型参数。
 - 可选 msgp 快路径：对参数类型跑 `msgp` 生成 `*_gen.go` 后，**值类型参数**（`func(o Outer) error`）自动走 msgp（无反射，更快）；**指针类型参数**（`func(o *Outer) error`）仍走 msgpack（为支持 `nil`）。两者 struct 默认都编码成 map 格式，互通。
 - 整数解码**不校验溢出**：`Emit` 传的整数与回调入参位宽不一致会静默截断（如 `int64(300)` 解成 `int8` 得 `44`，不报错），请保证 `Emit` 传参与回调签名类型严格一致。
 - `Emit` 传 `nil` 指针会正确还原为 `nil`。
 - 单个事件的参数个数受 `Msg.BodyCount`（`int8`）限制，最多 127 个；超过会直接返回 `too many args` 错误，不会静默丢参数。
-- **顺序**：同一条连接上的消息按到达顺序处理，所以 `On` 之后立刻 `Emit` 不会丢事件。但**跨连接之间没有顺序保证**——发布者与监听者是两条连接时，先发的 `On` 注册帧与后发的 `Emit` 之间仍有一个网络往返的窗口，稳妥做法是等注册完成（`On` 在连接已就绪时是同步的）或重试。
-- **投递语义是 at-most-once**：`Emit` 返回 `nil` 只代表所有监听者都回了包。监听者收下请求后断线，发布者会拿到 `connection lost before response` 错误，但事件是否已被处理无法确定，库不会自动重投。
+- **投递语义是 at-most-once**：没有匹配的监听者时，`Emit` 也会返回 `nil`。监听者收下请求后断线，发布者会拿到 `connection lost before response` 错误，事件是否已被处理无法确定，库不会自动重投。
 - 监听者断线时，它欠着的请求会被**立即**结算（错误里带 `connection lost before response`），不会让发布者干等 `SetTimeout`。
