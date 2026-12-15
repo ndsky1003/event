@@ -33,9 +33,10 @@ const (
 	msgChanSize    = maxBatchFrames // 接收队列容量按一个发送批次设置。
 )
 
-// Handler 处理收到的业务帧（flag_msg）的 body。
+// Handler 处理业务帧。conn 是收到该帧的连接，body 是帧体。
+// 同一条连接上的调用按收包顺序串行执行。
 type Handler interface {
-	HandleMsg(body []byte) error
+	HandleMsg(conn *Conn, body []byte) error
 }
 
 // connOption 配置连接层的心跳和读写超时。
@@ -581,7 +582,7 @@ func (this *Conn) dispatchMsg(body []byte) {
 			slog.Error("handler panic", "err", r)
 		}
 	}()
-	if err := h.HandleMsg(body); err != nil {
+	if err := h.HandleMsg(this, body); err != nil {
 		slog.Error("handler msg", "err", err)
 	}
 }

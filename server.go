@@ -533,7 +533,7 @@ func (this *server) settle(sid uint32, serviceName string, m *msg.Msg) {
 func (this *server) settleLocked(sid uint32, serviceName string, m *msg.Msg) *pendingWrite {
 	server_seq := m.Seq
 	s_call, ok := this.pending[server_seq]
-	if !ok {
+	if !ok || !s_call.hasTarget(sid) {
 		return nil
 	}
 	if _, dup := s_call.settled[sid]; dup {

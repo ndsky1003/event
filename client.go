@@ -163,16 +163,16 @@ func (this *Client) handshake(conn *Conn) error {
 	return nil
 }
 
-// HandleMsg 实现 Handler，由这条连接的 msgWorker 串行调用。
-// PING/PONG 已在传输层消化，不会走到这里。
-func (this *Client) HandleMsg(body []byte) error {
+// HandleMsg 结算服务端回包，或异步执行收到的业务请求。
+// 业务回调使用收到请求的连接写回响应。
+func (this *Client) HandleMsg(conn *Conn, body []byte) error {
 	var got msg.Msg
 	if _, err := coder.Decode(coder.Msgp, body, &got); err != nil {
 		return fmt.Errorf("%w,read body err:%w", ErrClientDecode, err)
 	}
 	switch got.T {
 	case msgtype.Req, msgtype.ReqRandOne, msgtype.ReqFastest:
-		go this.func_call(&got)
+		go this.func_call(conn, &got)
 	case msgtype.Res, msgtype.On:
 		this.resolve(&got)
 	default:
@@ -315,7 +315,7 @@ func (this *Client) parse(coderType coder.T, req_body_data []byte, req_args_coun
 	return
 }
 
-func (this *Client) func_call(req *msg.Msg) {
+func (this *Client) func_call(conn *Conn, req *msg.Msg) {
 	et := req.EventName
 	res := &msg.Msg{
 		T:         msgtype.Res,
@@ -323,14 +323,12 @@ func (this *Client) func_call(req *msg.Msg) {
 		EventName: et,
 		Flag:      req.Flag,
 	}
-	// 回调 panic 时兜底回一个错误包：否则服务端 pending 干等 Timeout（默认 10s）。
-	// 这里的 recover 只保护当前 goroutine（func_call 是被 go 出来的），
-	// dispatchMsg 的 recover 覆盖不到它。
+	// 回调在独立 goroutine 执行。捕获 panic 后，沿原连接回传错误供服务端结算。
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("func_call panic", "event", et, "err", r)
 			res.Err = fmt.Errorf("%w,回调 panic:%v", ErrClient, r).Error()
-			if err := this.Write(res); err != nil {
+			if err := writeClientMessage(conn, res); err != nil {
 				slog.Error("func_call write res", "err", err)
 			}
 		}
@@ -374,7 +372,7 @@ func (this *Client) func_call(req *msg.Msg) {
 		}
 	}
 
-	if err := this.Write(res); err != nil {
+	if err := writeClientMessage(conn, res); err != nil {
 		slog.Error("func_call write res", "err", err)
 	}
 }

@@ -84,16 +84,9 @@ func (this *service) writeHandshakeRes(res *msg.MsgVerifyRes) error {
 	return nil
 }
 
-// HandleMsg 实现 Handler，由 readPump 入队、msgWorker 串行调用。
-// PING/PONG 已经在传输层消化掉了，不会走到这里。
-//
-// 这里**必须同步**调用 server.handle，不能丢给 goroutine：
-// 服务端 handle 只做索引改动和转发，不执行任何用户代码，本身不耗时；
-// 一旦 go 出去，同一条连接上的消息顺序就没了——`On` 的注册帧可能排在
-// 紧随其后的 `Emit` 之后才被处理，那次 Emit 就变成"无人监听"，事件静默丢失。
-// 这正是之前端到端偶发失败的成因之一。
-// 真正的耗时（业务回调）在客户端侧由 func_call 异步执行，不在这条路径上。
-func (this *service) HandleMsg(body []byte) error {
+// HandleMsg 解码业务帧，并以该 service 的连接 ID 同步分发。
+// 同步调用 server.handle 保证同一条连接上的注册、发布和响应按帧到达顺序处理。
+func (this *service) HandleMsg(conn *Conn, body []byte) error {
 	var frame msg.Msg
 	if _, err := coder.Decode(coder.Msgp, body, &frame); err != nil {
 		return fmt.Errorf("%w,decode body err:%w", ErrServer, err)
