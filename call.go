@@ -6,6 +6,8 @@ type Call struct {
 	Msg  *msg.Msg
 	Done chan *Call
 	Err  error
+
+	conn *Conn // 仅记录注册请求实际使用的连接。
 }
 
 func NewCall(m *msg.Msg) *Call {

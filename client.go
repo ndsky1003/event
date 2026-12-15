@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/antlabs/timer"
 	"github.com/ndsky1003/event/v2/coder"
 	"github.com/ndsky1003/event/v2/eventname"
 	"github.com/ndsky1003/event/v2/msg"
@@ -30,17 +31,23 @@ type Client struct {
 	cancel context.CancelFunc
 
 	rwl    sync.RWMutex // protect topics 与 conn；On / SetConn / disconnect / Close 写
-	topics []topicEntry
+	topics []*topicEntry
 
-	l       sync.Mutex // protect conn / pending
-	conn    *Conn
-	pending map[uint64]*Call
+	l         sync.Mutex // 保护 conn、pending 和 callTimer
+	conn      *Conn
+	pending   map[uint64]pendingCall
+	callTimer timer.Timer
+}
+
+type pendingCall struct {
+	call    *Call
+	timeout interface{ Stop() bool }
 }
 
 func Dial(url string, opts ...*ClientOption) *Client {
 	c := &Client{
 		url:     url,
-		pending: make(map[uint64]*Call),
+		pending: make(map[uint64]pendingCall),
 	}
 	c.opt = ClientOptions().
 		SetName("").
@@ -123,7 +130,7 @@ func (this *Client) connect(ctx context.Context) (conn *Conn, err error) {
 	}
 	this.SetConn(conn)
 	slog.Info("client connected", "name", *this.opt.name, "url", this.url)
-	go this.regist_topic()
+	this.regist_topic(nil)
 	err = conn.Serve()
 	return conn, err
 }
@@ -176,10 +183,8 @@ func (this *Client) HandleMsg(body []byte) error {
 
 // resolve 把响应结算到对应的 Call 上
 func (this *Client) resolve(got *msg.Msg) {
-	seq := got.Seq
 	this.l.Lock()
-	call := this.pending[seq]
-	delete(this.pending, seq)
+	call := this.takePendingLocked(got.Seq)
 	this.l.Unlock()
 	if call == nil {
 		return
@@ -246,22 +251,49 @@ func (this *Client) CloseWithErr(err error) error {
 
 	this.cancel()
 	if this.conn != nil {
+		this.conn.Close()
 		this.conn = nil
-		this.stopLocked(fmt.Errorf("%w,%w client closed", ErrClient, err))
+	}
+	this.stopLocked(fmt.Errorf("%w,%w client closed", ErrClient, err))
+	if this.callTimer != nil {
+		this.callTimer.Stop()
 	}
 	return err
 }
 
 // stopLocked 必须持有 rwl 写锁与 l
 func (this *Client) stopLocked(err error) {
-	pending := this.pending
-	for _, call := range pending {
+	for seq := range this.pending {
+		call := this.takePendingLocked(seq)
 		call.Err = err
 		call.done()
 	}
-	this.pending = make(map[uint64]*Call)
+	this.pending = make(map[uint64]pendingCall)
 	for i := range this.topics {
 		this.topics[i].tp.IsRegistSuccess = false
+	}
+}
+
+// takePendingLocked 取走请求的结算权。调用方持有 l。
+func (this *Client) takePendingLocked(seq uint64) *Call {
+	pending, ok := this.pending[seq]
+	if !ok {
+		return nil
+	}
+	delete(this.pending, seq)
+	if pending.timeout != nil {
+		pending.timeout.Stop()
+	}
+	return pending.call
+}
+
+func (this *Client) failCall(seq uint64, err error) {
+	this.l.Lock()
+	call := this.takePendingLocked(seq)
+	this.l.Unlock()
+	if call != nil {
+		call.Err = err
+		call.done()
 	}
 }
 
@@ -308,7 +340,7 @@ func (this *Client) func_call(req *msg.Msg) {
 	var topics_tmp []topicEntry
 	for _, e := range this.topics {
 		if e.tp.Match(et) {
-			topics_tmp = append(topics_tmp, e)
+			topics_tmp = append(topics_tmp, *e)
 			isHaveTP = true
 		}
 	}
@@ -354,6 +386,10 @@ func (this *Client) Write(m *msg.Msg) error {
 	this.l.Lock()
 	c = this.conn
 	this.l.Unlock()
+	return writeClientMessage(c, m)
+}
+
+func writeClientMessage(c *Conn, m *msg.Msg) error {
 	if c == nil {
 		return fmt.Errorf("%w client connection is nil", ErrClient)
 	}
@@ -368,51 +404,62 @@ func (this *Client) Write(m *msg.Msg) error {
 // regist_topic 把 On 注册的 topic 上报给服务端，失败则隔 2s 重试直到全部成功。
 // 它同步阻塞 On，保证 On 返回时 topic 已在服务端就位，紧随其后的 Emit 不会落空。
 // Close 之后退出：循环和重试等待都检查 ctx.Done，避免服务器不可达时 On 永久阻塞。
-func (this *Client) regist_topic() {
-	for {
-		select {
-		case <-this.ctx.Done():
-			return
-		default:
-		}
-		if err := this.regist_topic_lock(); err != nil {
-			select {
-			case <-time.After(2 * time.Second):
-			case <-this.ctx.Done():
-				return
+func (this *Client) regist_topic(tp *topicEntry) {
+	if tp == nil { //regist_all
+		this.rwl.Lock()
+		defer this.rwl.Unlock()
+		for _, v := range this.topics {
+			if !v.tp.IsRegistSuccess {
+				go this.regist_topic_for(v)
 			}
-			continue
 		}
-		return
+
+	} else { //regist_one
+		go this.regist_topic_for(tp)
 	}
 }
 
-// regist_topic_lock 锁顺序 rwl -> l（emit → send 会拿 l）
-func (this *Client) regist_topic_lock() error {
-	opt := SendOptions()
-	opt.mergeClientOption(this.opt)
-	var errs []error
-	this.rwl.Lock()
-	for i := range this.topics {
-		tp := this.topics[i].tp
-		if !tp.IsRegistSuccess {
-			if call := <-this.emit_async(msgtype.On, tp.GetEventName(), *opt).Done; call.Err != nil {
-				err := fmt.Errorf("%w, emit_on:[%v] err:%w", ErrClient, tp.GetEventName(), call.Err)
-				slog.Error("client.go", "err", err)
-				errs = append(errs, err)
-			} else {
-				tp.IsRegistSuccess = true
-			}
+func (this *Client) regist_topic_for(topic *topicEntry) {
+	for {
+		err := this.regist_topic_one(topic)
+		if err == nil {
+			return
 		}
+		if errors.Is(err, ErrClientNoConnect) {
+			return
+		}
+		select {
+		case <-this.ctx.Done():
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+		slog.Error("regist_topic_for", "err", err)
 	}
-	this.rwl.Unlock()
-	if len(errs) > 0 {
-		return errors.Join(errs...)
+}
+
+func (this *Client) regist_topic_one(topic *topicEntry) error {
+	if topic == nil {
+		return nil
+	}
+	opt := SendOptions().SetTimeout(2 * time.Second)
+	opt.mergeClientOption(this.opt)
+	tp := topic.tp
+	name := tp.GetEventName()
+	call := <-this.send(msgtype.On, name, *opt).Done
+	if call.Err != nil {
+		return fmt.Errorf("%w, emit_on:[%v] err:%w", ErrClient, name, call.Err)
+	}
+	this.rwl.Lock()
+	defer this.rwl.Unlock()
+	this.l.Lock()
+	defer this.l.Unlock()
+	if call.conn == this.conn {
+		tp.IsRegistSuccess = true
 	}
 	return nil
 }
 
-func (this *Client) emit_async(t msgtype.T, en eventname.T, opt SendOption, args ...any) (call *Call) {
+func (this *Client) send(t msgtype.T, en eventname.T, opt SendOption, args ...any) (call *Call) {
 	m := &msg.Msg{
 		T:         t,
 		EventName: en,
@@ -454,25 +501,67 @@ func (this *Client) emit_async(t msgtype.T, en eventname.T, opt SendOption, args
 			return
 		}
 	}
-	this.send(call)
+	var ttl time.Duration
+	if opt.timeout != nil {
+		ttl = *opt.timeout
+	}
+	this.sendCall(call, ttl)
 	return
 }
 
-func (this *Client) send(call *Call) (err error) {
+func (this *Client) sendCall(call *Call, ttl time.Duration) error {
 	seq := this.seq.Add(1)
 	call.Msg.Seq = seq
-	defer func() {
-		if err != nil {
-			this.l.Lock()
-			delete(this.pending, seq)
-			this.l.Unlock()
-			call.Err = err
-			call.done()
-		}
-	}()
 	this.l.Lock()
-	this.pending[seq] = call
+	conn := this.conn
+	if this.closed.Load() || conn == nil {
+		this.l.Unlock()
+		err := fmt.Errorf("%w client connection is nil:%w", ErrClient, ErrClientNoConnect)
+		call.Err = err
+		call.done()
+		return err
+	}
+	if call.Msg.T == msgtype.On {
+		call.conn = conn
+	}
+	this.pending[seq] = pendingCall{call: call}
 	this.l.Unlock()
-	err = this.Write(call.Msg)
-	return
+
+	if err := writeClientMessage(conn, call.Msg); err != nil {
+		this.failCall(seq, err)
+		return err
+	}
+	if ttl > 0 {
+		this.scheduleCallTimeout(seq, ttl)
+	}
+	return nil
+}
+
+const wheelTick = 10 * time.Millisecond
+const maxWheelTTL = (1<<32 - 2) * wheelTick
+
+// scheduleCallTimeout 从入队成功后开始计时。若回包或断线已结算请求，则无需计时。
+func (this *Client) scheduleCallTimeout(seq uint64, ttl time.Duration) {
+	this.l.Lock()
+	defer this.l.Unlock()
+	pending, ok := this.pending[seq]
+	if !ok || this.closed.Load() {
+		return
+	}
+
+	expire := func() {
+		this.failCall(seq, fmt.Errorf("%w: waiting for response: %w", ErrClient, context.DeadlineExceeded))
+	}
+	if ttl < wheelTick || ttl > maxWheelTTL {
+		// 时间轮以 10 ms 为一格。超出粒度或范围时用 Go 定时器。
+		pending.timeout = time.AfterFunc(ttl, expire)
+	} else {
+		if this.callTimer == nil {
+			this.callTimer = timer.NewTimer()
+			go this.callTimer.Run()
+		}
+		// 时间轮向下取整，先向上补齐一个时间片。
+		pending.timeout = this.callTimer.AfterFunc(ttl+wheelTick-1, expire)
+	}
+	this.pending[seq] = pending
 }

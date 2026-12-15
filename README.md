@@ -130,6 +130,7 @@ if err := srv.Shutdown(); err != nil {
 | `SetSecret(string)` | 握手密钥 | 空 |
 | `SetCheckInterval(time.Duration)` | 断线重连间隔（指数退避的起点） | `2s` |
 | `SetHeartInterval(time.Duration)` | 心跳间隔 | `10s` |
+| `SetTimeout(time.Duration)` | 请求入队后等待回包的超时，可用 `SendOptions().SetTimeout` 单次覆盖 | 关闭 |
 | `SetIsWrapError(bool)` | 是否包装错误来源（本次发送的默认值，可被 `Builder`/`SendOption` 覆盖） | `true` |
 | `SetCoderType(coder.T)` | 事件参数编码方式（`Raw`/`JSON`/`Msgp`） | `Msgp` |
 
@@ -142,6 +143,8 @@ if err := call.Err; err != nil {
     // handle error
 }
 ```
+
+`SetTimeout` 取正值时启用客户端超时，可用 `errors.Is(err, context.DeadlineExceeded)` 判断。超时只结束本地等待，远端已收到的事件仍可能继续执行。
 
 批量发布（并发发多条、等全部，比逐个同步 `Emit` 快一个数量级）：
 

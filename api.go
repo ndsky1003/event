@@ -17,7 +17,7 @@ func (this *Client) Emit(en eventname.T, args ...any) error {
 func (this *Client) EmitAsync(en eventname.T, args ...any) (call *Call) {
 	opt := SendOptions()
 	opt.mergeClientOption(this.opt)
-	return this.emit_async(msgtype.Req, en, *opt, args...)
+	return this.send(msgtype.Req, en, *opt, args...)
 }
 
 // EmitSomeOne 随机选一个监听者投递（其余监听者不执行回调），等它返回。
@@ -30,7 +30,7 @@ func (this *Client) EmitSomeOne(en eventname.T, args ...any) error {
 func (this *Client) EmitSomeOneAsnyc(en eventname.T, args ...any) *Call {
 	opt := SendOptions()
 	opt.mergeClientOption(this.opt)
-	return this.emit_async(msgtype.ReqRandOne, en, *opt, args...)
+	return this.send(msgtype.ReqRandOne, en, *opt, args...)
 }
 
 // EmitFastest 广播给所有监听者，谁先回包就用谁的结果。
@@ -44,7 +44,7 @@ func (this *Client) EmitFastest(en eventname.T, args ...any) error {
 func (this *Client) EmitFastestAsync(en eventname.T, args ...any) *Call {
 	opt := SendOptions()
 	opt.mergeClientOption(this.opt)
-	return this.emit_async(msgtype.ReqFastest, en, *opt, args...)
+	return this.send(msgtype.ReqFastest, en, *opt, args...)
 }
 
 // EmitBatch 批量发布：并发发送同一事件的多个参数组合，等所有监听者都响应后返回。
@@ -130,21 +130,17 @@ func (this *Client) On(t eventname.T, Func any) error {
 			break
 		}
 	}
+	var append_topic *topicEntry
 	if isExist {
 		this.topics[existIdx].methods = methods
 	} else {
 		methods = []*method{mType}
-		this.topics = append(this.topics, topicEntry{tp: newtp, methods: methods})
+		append_topic = &topicEntry{tp: newtp, methods: methods}
+		this.topics = append(this.topics, append_topic)
 	}
 	this.rwl.Unlock()
-	if !isExist {
-		// 同步注册。用 go 的话，On 之后紧跟的 Emit 可能先到达服务端——
-		// 那时 topic 还没注册，事件直接变成"无人监听"被丢掉，而且不报错。
-		// 服务端现在也是同步处理单条连接的消息（service.HandleMsg），
-		// 两端一起才真正保证顺序。
-		// 连接还没起来时 regist_topic 会隔 2s 重试直到成功，所以这里会阻塞
-		// 到连上为止，保证 On 返回时 topic 已在服务端就位。
-		this.regist_topic()
+	if append_topic != nil {
+		this.regist_topic(append_topic)
 	}
 	return nil
 }

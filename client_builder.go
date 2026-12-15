@@ -53,7 +53,7 @@ func (this *builder) Send() (call *Call) {
 	if this.t == msgtype.Invalid {
 		this.t = msgtype.Req
 	}
-	call = this.client.emit_async(this.t, this.en, this.opt, this.args...)
+	call = this.client.send(this.t, this.en, this.opt, this.args...)
 	return
 }
 

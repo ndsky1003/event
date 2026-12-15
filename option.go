@@ -71,7 +71,7 @@ func (this *ClientOption) SetCoderType(t coder.T) *ClientOption {
 	return this
 }
 
-// SetTimeout 等待所有监听者响应的超时。t 是完整的 time.Duration，例如 10*time.Second，不是秒数。
+// SetTimeout 设置客户端等待回包的默认超时，从请求入队后计时。t <= 0 时禁用客户端超时。
 func (this *ClientOption) SetTimeout(t time.Duration) *ClientOption {
 	if this == nil {
 		return this
@@ -183,7 +183,7 @@ func SendOptions() *SendOption {
 	return &SendOption{}
 }
 
-// SetTimeout 设置本次发送的等待超时。t 是完整的 time.Duration，例如 10*time.Second，不是秒数。
+// SetTimeout 覆盖本次发送的客户端等待超时，从请求入队后计时。t <= 0 时禁用。
 func (this *SendOption) SetTimeout(t time.Duration) *SendOption {
 	if this == nil {
 		return this

@@ -1,6 +1,7 @@
 package event
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -734,6 +735,81 @@ func TestListenerDeathReleasesPending(t *testing.T) {
 		t.Logf("监听者断线立即结算: %v", c.Err)
 	case <-time.After(timeout * 2 / 5):
 		t.Fatalf("等了 %v 还没结果：监听者欠的响应没有被断线收尾", timeout*2/5)
+	}
+}
+
+func TestClientCallTimeout(t *testing.T) {
+	addr, srv := startServer(t)
+	sub := Dial(addr, ClientOptions().SetCheckInterval(100*time.Millisecond))
+	defer sub.Close()
+
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	defer func() {
+		if release != nil {
+			close(release)
+		}
+	}()
+	blocked := release
+	if err := sub.On("itest.client-timeout", func() error {
+		started <- struct{}{}
+		<-blocked
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "监听者注册", func() bool { return listenerCount(srv) == 1 })
+
+	const ttl = 60 * time.Millisecond
+	pub := Dial(addr, ClientOptions().SetCheckInterval(100*time.Millisecond).SetTimeout(ttl))
+	defer pub.Close()
+	waitFor(t, 5*time.Second, "发布者连接", func() bool { return isConnected(pub) })
+
+	timed := pub.EmitAsync("itest.client-timeout")
+	select {
+	case <-timed.Done:
+		if !errors.Is(timed.Err, context.DeadlineExceeded) {
+			t.Fatalf("期望客户端超时，得到 %v", timed.Err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("超时没有结算 Call")
+	}
+
+	unlimited := pub.Builder().
+		BuildEventName("itest.client-timeout").
+		BuildSendOption(SendOptions().SetTimeout(0)).
+		EmitAsync()
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("监听者未收到请求")
+		}
+	}
+	select {
+	case <-unlimited.Done:
+		t.Fatalf("本次发送已禁用客户端超时，却提前返回 %v", unlimited.Err)
+	case <-time.After(2 * ttl):
+	}
+	close(release)
+	release = nil
+	select {
+	case <-unlimited.Done:
+		if unlimited.Err != nil {
+			t.Fatal(unlimited.Err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("未收到回包")
+	}
+	waitFor(t, time.Second, "服务端结算两次请求", func() bool {
+		srv.l.Lock()
+		defer srv.l.Unlock()
+		return len(srv.pending) == 0
+	})
+	select {
+	case <-timed.Done:
+		t.Fatal("迟到的回包重复结算了超时请求")
+	default:
 	}
 }
 
