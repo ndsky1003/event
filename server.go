@@ -33,13 +33,13 @@ type server struct {
 	opt *ServerOption
 	seq atomic.Uint64
 	tm  timer.Timer //时间轮
-	l   sync.Mutex  //protect under: exact / regs / services / pending / service.tps / listeners
-	// listeners 必须存下来：不存就关不掉，listen() 里的 Accept 错误分支
-	// 就成了永久忙循环，而且进程也退不出去。
+	// l 保护监听和连接的登记、topic 索引及 pending，
+	// 也串行化监听启动时的关闭检查和 acceptWg 加计数。
+	l         sync.Mutex
 	listeners []net.Listener
-	// acceptWg 数 accept 循环，connWg 数已接进来的连接处理。
-	// 分开是因为 Shutdown 必须"先等 accept 退出、再断连接"，
-	// 合成一个就会自己等自己（连接没断，handle_conn 就不会返回）。
+	// acceptWg 跟踪监听流程，connWg 跟踪已接入的连接处理。
+	// Shutdown 先等监听流程退出，确保 connWg 加计数结束，
+	// 然后关闭连接并等待连接处理退出。
 	acceptWg         sync.WaitGroup
 	connWg           sync.WaitGroup
 	closed           atomic.Bool
@@ -117,9 +117,9 @@ func (this *ServerOption) connOptions() *connOption {
 	return o
 }
 
-// addrs ["192.168.0.1:8080","192.168.0.2:8080"]
-// 最后一个地址阻塞（保持原有语义），前面的各起一个 goroutine。
-// 想让阻塞的那个返回，就调 Shutdown。
+// Listens 监听多个地址。
+// 第一个地址由当前 goroutine 监听，其余地址各起一个 goroutine。
+// Shutdown 关闭监听后，阻塞的调用会返回。
 func (this *server) Listens(addrs ...string) {
 	for i, addr := range slices.Backward(addrs) {
 		if i != 0 {
@@ -130,7 +130,7 @@ func (this *server) Listens(addrs ...string) {
 	}
 }
 
-//url:port
+// Listen 在指定地址监听，阻塞直到该监听退出。
 func (this *server) Listen(url string) {
 	this.listen(url)
 }
@@ -152,16 +152,21 @@ func listenAddr(addr string) (net.Listener, error) {
 }
 
 func (this *server) listen(url string) {
-	if this == nil {
-		panic("server is nil")
-	}
-	this.acceptWg.Add(1)
-	defer this.acceptWg.Done()
-
 	if this.closed.Load() {
 		slog.Error("server already shutdown, skip listen", "url", url)
 		return
 	}
+	// 持锁复查关闭状态并加计数，与 Shutdown 获取同一把锁同步。
+	this.l.Lock()
+	if this.closed.Load() {
+		this.l.Unlock()
+		slog.Error("server already shutdown, skip listen", "url", url)
+		return
+	}
+	this.acceptWg.Add(1)
+	this.l.Unlock()
+	defer this.acceptWg.Done()
+
 	listen, err := listenAddr(url)
 	if err != nil {
 		panic(err)
@@ -231,12 +236,12 @@ func (this *server) add_listener(l net.Listener) bool {
 	return true
 }
 
-// Shutdown 关掉服务端：停止监听 → 断开所有客户端连接 → 停掉时间轮，
-// 并等已接进来的连接处理干净。幂等。
+// Shutdown 停止服务端，重复调用会直接返回。
+// 首次调用先取消握手，再关闭监听器并等待监听流程退出，
+// 然后关闭已登记的连接，等待连接处理退出，最后停止时间轮。
 //
-// 阻塞在 Listen / Listens 里的调用会因为 Accept 返回错误而返回。
-// 不调 Shutdown 的话，accept 循环和 timer.Run 的 goroutine 都没有退出的一天，
-// 进程只能靠 main 返回或 os.Exit 收尾。
+// 监听器关闭会唤醒阻塞在 Accept 的 Listen / Listens 调用。
+// 监听和连接的等待都在锁外进行。
 func (this *server) Shutdown() error {
 	if !this.closed.CompareAndSwap(false, true) {
 		return nil
@@ -244,7 +249,7 @@ func (this *server) Shutdown() error {
 	// 握手中的连接尚未登记到 services，需要单独取消。
 	this.cancelHandshakes()
 
-	this.l.Lock()
+	this.l.Lock() // 等待已通过锁内关闭检查的 Listen 完成加计数。
 	listeners := this.listeners
 	this.listeners = nil
 	sids := make([]uint32, 0, len(this.services))
@@ -259,12 +264,12 @@ func (this *server) Shutdown() error {
 			errs = append(errs, fmt.Errorf("%w,close listener err:%w", ErrServer, err))
 		}
 	}
-	// 先等 accept 循环退出，之后才不会有新连接进来
+	// 等监听流程退出，确保所有 connWg.Add 已完成。
 	this.acceptWg.Wait()
 
-	// 再断开所有客户端：连接一关，对端的 readPump 就退出，
-	// 它们本地挂着的 Call 会被 disconnect 结算掉。
-	// 顺带把这条连接欠着的响应结算掉（closeLocked 里做）。
+	// 关闭已登记的客户端连接，唤醒连接的读写泵。
+	// 服务端结算这些连接未返回的响应。
+	// 客户端检测到断线后结算本地待完成的 Call。
 	for _, sid := range sids {
 		if err := this.Close(sid, true); err != nil {
 			errs = append(errs, err)
