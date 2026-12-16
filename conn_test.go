@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"os"
 	"testing"
 	"time"
 )
@@ -76,5 +77,28 @@ func TestConnOversizedFrameRejected(t *testing.T) {
 		t.Fatalf("刚好到上限的帧不该被拒: %v", err)
 	} else {
 		f.Release()
+	}
+}
+
+func TestConnWriteTimeoutReleasesBatchBuffers(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+
+	opt := ConnOptions().SetHeartInterval(time.Second).SetWriteTimeoutFactor(0.02)
+	c := New(context.Background(), a, nil, opt)
+	defer c.Close()
+
+	for range 2 {
+		if err := c.Write(make([]byte, maxFrameSize)); err != nil {
+			t.Fatalf("待发帧入队失败: %v", err)
+		}
+	}
+
+	// 对端保持连接且不读，让整个批次触发写超时。
+	if err := c.Serve(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("期望写超时，实际为 %v", err)
+	}
+	if c.bufs != nil {
+		t.Fatal("写泵退出后仍持有批量缓冲切片")
 	}
 }
