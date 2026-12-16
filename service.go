@@ -1,6 +1,7 @@
 package event
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -49,9 +50,13 @@ func newService(server *server, id uint32, conn *Conn) *service {
 }
 
 // handshake 鉴权握手。必须在 conn.Serve() 之前调用：
-// 那时 readPump/writePump 都还没起，只有当前 goroutine 碰 socket，
-// 所以可以用 WriteToConn / Read 这种同步读写。
-func (this *service) handshake() error {
+// 那时 readPump/writePump 都还没起，可以直接同步读写 socket。
+func (this *service) handshake(ctx context.Context) error {
+	stop := context.AfterFunc(ctx, func() {
+		this.conn.CloseWithError(ctx.Err())
+	})
+	defer stop()
+
 	body, err := this.conn.Read(5 * time.Second)
 	if err != nil {
 		return fmt.Errorf("%w,read verify req:%w", ErrServer, err)

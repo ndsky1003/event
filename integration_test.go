@@ -1185,6 +1185,40 @@ func TestListenerDeathReleasesManyPending(t *testing.T) {
 	t.Logf("%d 条在途请求随监听者断线全部结算，耗时 %v", n, cost.Round(time.Millisecond))
 }
 
+func TestServerShutdownInterruptsHandshake(t *testing.T) {
+	addr, srv := startServer(t)
+	var peer net.Conn
+	waitFor(t, time.Second, "TCP 连接建立", func() bool {
+		var err error
+		peer, err = net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		return err == nil
+	})
+	defer peer.Close()
+	waitFor(t, time.Second, "服务端开始处理连接", func() bool {
+		return srv.sid.Load() > 0
+	})
+
+	// 保持连接打开且不发鉴权请求，验证服务端主动关闭。
+	done := make(chan error, 1)
+	go func() { done <- srv.Shutdown() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Shutdown 返回错误: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Shutdown 仍在等待未完成的握手")
+	}
+
+	if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1]byte
+	if _, err := peer.Read(buf[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("服务端应关闭握手 socket，实际读错误: %v", err)
+	}
+}
+
 // Shutdown 必须把服务端彻底收干净：accept 循环退出、连接断开、pending 清零、
 // 端口释放、幂等。原来 listen() 里 Accept 出错是裸 continue，
 // 没有关 listener 的地方，所以那个循环永远退不出去。

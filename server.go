@@ -40,9 +40,11 @@ type server struct {
 	// acceptWg 数 accept 循环，connWg 数已接进来的连接处理。
 	// 分开是因为 Shutdown 必须"先等 accept 退出、再断连接"，
 	// 合成一个就会自己等自己（连接没断，handle_conn 就不会返回）。
-	acceptWg sync.WaitGroup
-	connWg   sync.WaitGroup
-	closed   atomic.Bool
+	acceptWg         sync.WaitGroup
+	connWg           sync.WaitGroup
+	closed           atomic.Bool
+	handshakeCtx     context.Context
+	cancelHandshakes context.CancelFunc
 	// 普通 topic：事件名字符串相等，直接查表
 	exact map[eventname.T]*topicSids
 	// 正则 topic：字面量做 key 去重，匹配只能线性扫
@@ -87,12 +89,15 @@ type pendingWrite struct {
 }
 
 func NewServer(opts ...*ServerOption) *server {
+	handshakeCtx, cancelHandshakes := context.WithCancel(context.Background())
 	c := &server{
-		tm:       timer.NewTimer(),
-		services: map[uint32]*service{},
-		exact:    map[eventname.T]*topicSids{},
-		regs:     map[eventname.T]*topicSids{},
-		pending:  map[uint64]*server_call{},
+		tm:               timer.NewTimer(),
+		services:         map[uint32]*service{},
+		exact:            map[eventname.T]*topicSids{},
+		regs:             map[eventname.T]*topicSids{},
+		pending:          map[uint64]*server_call{},
+		handshakeCtx:     handshakeCtx,
+		cancelHandshakes: cancelHandshakes,
 	}
 	c.opt = ServerOptions().
 		SetSecret("").
@@ -236,6 +241,8 @@ func (this *server) Shutdown() error {
 	if !this.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	// 握手中的连接尚未登记到 services，需要单独取消。
+	this.cancelHandshakes()
 
 	this.l.Lock()
 	listeners := this.listeners
@@ -289,8 +296,10 @@ func (this *server) handle_conn(raw net.Conn) {
 	s := newService(this, sid, conn)
 	conn.SetHandler(s)
 
-	if err := s.handshake(); err != nil {
-		slog.Error("handshake", "err", err)
+	if err := s.handshake(this.handshakeCtx); err != nil {
+		if this.handshakeCtx.Err() == nil {
+			slog.Error("handshake", "err", err)
+		}
 		if e := conn.Close(); e != nil {
 			slog.Error("close conn", "err", e)
 		}
