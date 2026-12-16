@@ -171,11 +171,11 @@ func New(ctx context.Context, conn net.Conn, handler Handler, opts ...*connOptio
 		opt.SetHeartInterval(defaultHeartInterval)
 	}
 
-	if *opt.ReadTimeoutFactor <= 0 || math.IsNaN(*opt.ReadTimeoutFactor) {
+	if factor := *opt.ReadTimeoutFactor; factor <= 0 || math.IsNaN(factor) || math.IsInf(factor, 1) {
 		opt.SetReadTimeoutFactor(2.2)
 	}
 
-	if *opt.WriteTimeoutFactor <= 0 || math.IsNaN(*opt.WriteTimeoutFactor) {
+	if factor := *opt.WriteTimeoutFactor; factor <= 0 || math.IsNaN(factor) || math.IsInf(factor, 1) {
 		opt.SetWriteTimeoutFactor(2.2)
 	}
 

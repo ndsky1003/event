@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -909,6 +910,35 @@ func TestClientCloseStopsReconnect(t *testing.T) {
 	// Close 之后 Emit 必须明确报错，而不是静默成功
 	if err := c.Emit("itest.after-close"); err == nil {
 		t.Fatal("Close 之后 Emit 应该报错")
+	}
+}
+
+func TestClientCloseInterruptsHandshake(t *testing.T) {
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := listener.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	client := Dial(listener.Addr().String())
+	defer client.Close()
+	raw, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := New(context.Background(), raw, nil)
+	defer peer.Close()
+	if _, err := peer.Read(time.Second); err != nil {
+		t.Fatalf("读取客户端鉴权请求失败: %v", err)
+	}
+
+	// 保持对端连接打开且不回复鉴权，直到客户端主动关闭 socket。
+	client.Close()
+	if _, err := peer.Read(time.Second); !errors.Is(err, io.EOF) {
+		t.Fatalf("客户端应在握手超时前关闭 socket，实际读错误: %v", err)
 	}
 }
 

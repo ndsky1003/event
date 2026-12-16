@@ -3,10 +3,28 @@ package event
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
 	"testing"
 	"time"
 )
+
+func TestConnInfiniteTimeoutFactorsUseDefaults(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+
+	opt := ConnOptions().
+		SetHeartInterval(40 * time.Millisecond).
+		SetReadTimeoutFactor(math.Inf(1)).
+		SetWriteTimeoutFactor(math.Inf(1))
+	c := New(context.Background(), a, nil, opt)
+	defer c.Close()
+
+	const want = 88 * time.Millisecond
+	if c.readTimeout != want || c.writeTimeout != want {
+		t.Fatalf("读写超时应为 %v，实际为 %v 和 %v", want, c.readTimeout, c.writeTimeout)
+	}
+}
 
 // 连接关掉之后 write 必须返回真错误。
 // 返回 nil 的话，上层 writeLocked 会以为"已经发出去了"，

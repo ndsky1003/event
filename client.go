@@ -29,6 +29,7 @@ type Client struct {
 	closed atomic.Bool
 	ctx    context.Context
 	cancel context.CancelFunc
+	dialer net.Dialer
 
 	rwl    sync.RWMutex // protect topics 与 conn；On / SetConn / disconnect / Close 写
 	topics []*topicEntry
@@ -109,26 +110,32 @@ func (this *Client) keepAlive() {
 }
 
 // dial 按地址前缀拨号：unix:// 走 Unix domain socket（同机），其余走 TCP。
-func dial(addr string) (net.Conn, error) {
+func (this *Client) dial(ctx context.Context, addr string) (net.Conn, error) {
 	if path, ok := strings.CutPrefix(addr, "unix://"); ok {
-		return net.Dial("unix", path)
+		return this.dialer.DialContext(ctx, "unix", path)
 	}
-	return net.Dial("tcp", addr)
+	return this.dialer.DialContext(ctx, "tcp", addr)
 }
 
 // connect 建立连接、完成握手，然后阻塞到连接结束，返回连接与终止原因。
 // 握手失败会关闭连接并置 conn 为 nil，避免泄漏尚未 Serve 的连接。
 func (this *Client) connect(ctx context.Context) (conn *Conn, err error) {
-	raw, err := dial(this.url)
+	var raw net.Conn
+	raw, err = this.dial(ctx, this.url)
 	if err != nil {
-		return nil, fmt.Errorf("%w dial err: %w", ErrClient, err)
+		err = fmt.Errorf("%w dial err: %w", ErrClient, err)
+		return
 	}
 	conn = New(ctx, raw, this, &this.opt.connOption)
-	if err = this.handshake(conn); err != nil {
+	if err = this.handshake(ctx, conn); err != nil {
 		conn.CloseWithError(err)
-		return nil, err
+		return
 	}
-	this.SetConn(conn)
+	if b := this.SetConn(conn); !b {
+		err = fmt.Errorf("%w,client is shutdown。", ErrClient)
+		conn.CloseWithError(err)
+		return
+	}
 	slog.Info("client connected", "name", *this.opt.name, "url", this.url)
 	this.regist_topic(nil)
 	err = conn.Serve()
@@ -136,7 +143,13 @@ func (this *Client) connect(ctx context.Context) (conn *Conn, err error) {
 }
 
 // handshake 在 pump 启动前完成鉴权。必须单 goroutine 调用。
-func (this *Client) handshake(conn *Conn) error {
+func (this *Client) handshake(ctx context.Context, conn *Conn) error {
+	// 关闭 socket 会唤醒正在阻塞的握手读写。
+	stop := context.AfterFunc(ctx, func() {
+		conn.CloseWithError(ctx.Err())
+	})
+	defer stop()
+
 	req := &msg.MsgVerifyReq{
 		Name:   *this.opt.name,
 		Secret: *this.opt.secret,
@@ -203,16 +216,23 @@ func (this *Client) resolve(got *msg.Msg) {
 
 // SetConn 换上新的连接，关闭旧连接并结算它欠的 pending。
 // 只在 connect 成功握手后调用；重连成功后旧连接上未完成的响应一并作废。
-func (this *Client) SetConn(conn *Conn) {
+func (this *Client) SetConn(conn *Conn) bool {
+	if this.closed.Load() {
+		return false
+	}
 	this.rwl.Lock()
 	defer this.rwl.Unlock()
 	this.l.Lock()
 	defer this.l.Unlock()
+	if this.closed.Load() {
+		return false
+	}
 	if c := this.conn; c != nil && c != conn {
 		c.CloseWithError(nil)
 	}
 	this.conn = conn
 	this.stopLocked(fmt.Errorf("%w,reset connection", ErrClient))
+	return true
 }
 
 // disconnect 在连接结束时收尾：清掉 conn 指针并结算它欠的 pending。
