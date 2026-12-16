@@ -1440,3 +1440,47 @@ func TestEmitFastestUsesFastest(t *testing.T) {
 		return executed[0].Load() > 0 && executed[1].Load() > 0 && executed[2].Load() > 0
 	})
 }
+
+func TestClientHandshakeFailureBackoff(t *testing.T) {
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := listener.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	rejection, err := coder.Encode(coder.Msgp, nil, &msg.MsgVerifyRes{Err: "invalid secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const interval = 40 * time.Millisecond
+	client := Dial(listener.Addr().String(), ClientOptions().SetCheckInterval(interval))
+	defer client.Close()
+
+	var rejectedAt time.Time
+	for attempt := range 3 {
+		raw, err := listener.Accept()
+		if err != nil {
+			t.Fatalf("等待第 %d 次拨号: %v", attempt+1, err)
+		}
+		acceptedAt := time.Now()
+		peer := New(context.Background(), raw, nil)
+		defer peer.Close()
+
+		if attempt > 0 {
+			want := interval << attempt
+			if delay := acceptedAt.Sub(rejectedAt); delay < want {
+				t.Fatalf("第 %d 次拨号前只等了 %v，期望至少 %v", attempt+1, delay, want)
+			}
+		}
+		if _, err := peer.Read(time.Second); err != nil {
+			t.Fatalf("读取鉴权请求: %v", err)
+		}
+		rejectedAt = time.Now()
+		if err := peer.WriteToConn(time.Second, rejection); err != nil {
+			t.Fatalf("发送鉴权拒绝响应: %v", err)
+		}
+	}
+}

@@ -117,29 +117,26 @@ func (this *Client) dial(ctx context.Context, addr string) (net.Conn, error) {
 	return this.dialer.DialContext(ctx, "tcp", addr)
 }
 
-// connect 建立连接、完成握手，然后阻塞到连接结束，返回连接与终止原因。
-// 握手失败会关闭连接并置 conn 为 nil，避免泄漏尚未 Serve 的连接。
-func (this *Client) connect(ctx context.Context) (conn *Conn, err error) {
-	var raw net.Conn
-	raw, err = this.dial(ctx, this.url)
+// connect 完成握手并安装连接后，阻塞到连接结束。
+// 建连失败时返回 nil 和错误，供 keepAlive 累加退避间隔。
+func (this *Client) connect(ctx context.Context) (*Conn, error) {
+	raw, err := this.dial(ctx, this.url)
 	if err != nil {
-		err = fmt.Errorf("%w dial err: %w", ErrClient, err)
-		return
+		return nil, fmt.Errorf("%w dial err: %w", ErrClient, err)
 	}
-	conn = New(ctx, raw, this, &this.opt.connOption)
-	if err = this.handshake(ctx, conn); err != nil {
+	conn := New(ctx, raw, this, &this.opt.connOption)
+	if err := this.handshake(ctx, conn); err != nil {
 		conn.CloseWithError(err)
-		return
+		return nil, err
 	}
-	if b := this.SetConn(conn); !b {
-		err = fmt.Errorf("%w,client is shutdown。", ErrClient)
+	if !this.SetConn(conn) {
+		err := fmt.Errorf("%w,client is shutdown。", ErrClient)
 		conn.CloseWithError(err)
-		return
+		return nil, err
 	}
 	slog.Info("client connected", "name", *this.opt.name, "url", this.url)
 	this.regist_topic(nil)
-	err = conn.Serve()
-	return conn, err
+	return conn, conn.Serve()
 }
 
 // handshake 在 pump 启动前完成鉴权。必须单 goroutine 调用。
