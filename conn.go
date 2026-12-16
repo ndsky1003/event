@@ -460,6 +460,8 @@ func (this *Conn) writePump() (err error) {
 
 	batch := make([]*frame, 0, maxBatchFrames)
 	defer func() {
+		// 写失败时，bufs 仍可能引用尚未写出的帧数据。
+		this.bufs = nil
 		for _, f := range batch {
 			f.Release()
 		}

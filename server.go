@@ -305,7 +305,12 @@ func (this *server) handle_conn(raw net.Conn) {
 		}
 		return
 	}
-
+	if this.closed.Load() {
+		if e := conn.Close(); e != nil {
+			slog.Error("close conn", "err", e)
+		}
+		return
+	}
 	this.l.Lock()
 	if this.closed.Load() {
 		// Shutdown 正好落在握手和登记之间：别把自己挂上去，直接收场
