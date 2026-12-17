@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/antlabs/timer"
 	"github.com/ndsky1003/event/v2/coder"
 	"github.com/ndsky1003/event/v2/eventname"
 	"github.com/ndsky1003/event/v2/flags"
@@ -21,8 +20,7 @@ import (
 	"github.com/ndsky1003/event/v2/msgtype"
 )
 
-// 锁顺序固定为 rwl -> l：持 l 的代码路径不得再去拿 rwl，
-// 否则会和 On / regist_topic_lock 交叉死锁。
+// Client 保存跨重连的订阅和单调递增的请求序号。
 type Client struct {
 	url    string
 	seq    atomic.Uint64
@@ -32,25 +30,14 @@ type Client struct {
 	cancel context.CancelFunc
 	dialer net.Dialer
 
-	rwl    sync.RWMutex // protect topics 与 conn；On / SetConn / disconnect / Close 写
-	topics []*topicEntry
-
-	l         sync.Mutex // 保护 conn、pending 和 callTimer
-	conn      *Conn
-	pending   map[uint64]pendingCall
-	callTimer timer.Timer
-}
-
-type pendingCall struct {
-	call    *Call
-	timeout interface{ Stop() bool }
+	// rwl 保护 topics，并串行化会话切换与 On。收发只需原子读取当前会话。
+	rwl     sync.RWMutex
+	topics  []*topicEntry
+	session atomic.Pointer[session]
 }
 
 func Dial(url string, opts ...*ClientOption) *Client {
-	c := &Client{
-		url:     url,
-		pending: make(map[uint64]pendingCall),
-	}
+	c := &Client{url: url}
 	c.opt = ClientOptions().
 		SetName("").
 		SetCheckInterval(2 * time.Second).
@@ -123,7 +110,7 @@ func (this *Client) dial(ctx context.Context, addr string) (net.Conn, error) {
 func (this *Client) connect(ctx context.Context) (*Conn, error) {
 	raw, err := this.dial(ctx, this.url)
 	if err != nil {
-		return nil, fmt.Errorf("%w dial err: %w", ErrClient, err)
+		return nil, clientFailure(ClientNotConnected, "dial", err)
 	}
 	conn := New(ctx, raw, this, &this.opt.connOption)
 	if err := this.handshake(ctx, conn); err != nil {
@@ -131,12 +118,11 @@ func (this *Client) connect(ctx context.Context) (*Conn, error) {
 		return nil, err
 	}
 	if !this.SetConn(conn) {
-		err := fmt.Errorf("%w,client is shutdown。", ErrClient)
+		err := connectionError(ErrConnClosed)
 		conn.CloseWithError(err)
 		return nil, err
 	}
 	slog.Info("client connected", "name", *this.opt.name, "url", this.url)
-	this.regist_topic(nil)
 	return conn, conn.Serve()
 }
 
@@ -154,22 +140,22 @@ func (this *Client) handshake(ctx context.Context, conn *Conn) error {
 	}
 	body, err := coder.Encode(coder.Msgp, nil, req)
 	if err != nil {
-		return fmt.Errorf("%w,encode verify req err:%w", ErrClient, err)
+		return clientFailure(ClientEncodeError, "encode verify req", err)
 	}
 	if err = conn.WriteToConn(5*time.Second, body); err != nil {
-		return fmt.Errorf("%w,write verify req err:%w", ErrClient, err)
+		return clientFailure(ClientInternal, "write verify req", err)
 	}
 
 	body, err = conn.Read(5 * time.Second)
 	if err != nil {
-		return fmt.Errorf("%w,read verify res err:%w", ErrClient, err)
+		return clientFailure(ClientInternal, "read verify res", err)
 	}
 	var res msg.MsgVerifyRes
 	if _, err = coder.Decode(coder.Msgp, body, &res); err != nil {
-		return fmt.Errorf("%w,decode verify res err:%w", ErrClient, err)
+		return clientFailure(ClientDecodeError, "decode verify res", err)
 	}
 	if res.Err != "" {
-		return fmt.Errorf("%w,%v", ErrServer, res.Err)
+		return failure(ClientUnauthorized, res.Err, ErrServer, ErrClient)
 	}
 	return nil
 }
@@ -177,80 +163,72 @@ func (this *Client) handshake(ctx context.Context, conn *Conn) error {
 // HandleMsg 结算服务端回包，或异步执行收到的业务请求。
 // 业务回调使用收到请求的连接写回响应。
 func (this *Client) HandleMsg(conn *Conn, body []byte) error {
-	var got msg.Req
-	if _, err := coder.Decode(coder.Msgp, body, &got); err != nil {
-		return fmt.Errorf("%w,read body err:%w", ErrClientDecode, err)
+	m, err := decodeFrame(body)
+	if err != nil {
+		return clientFailure(ClientDecodeError, "decode message", err)
 	}
-	switch got.T {
-	case msgtype.Req, msgtype.ReqRandOne, msgtype.ReqFastest:
-		go this.func_call(conn, &got)
-	case msgtype.Res, msgtype.On:
-		this.resolve(&got)
+	switch m.T {
+	case msgtype.Res:
+		if s := this.session.Load(); s != nil && s.conn == conn {
+			s.resolve(m)
+		}
+	case msgtype.On:
+		return clientFailure(ClientDecodeError, "unexpected registration request", nil)
 	default:
-		slog.Info("invalid msg", "msg", got)
+		go this.func_call(conn, m)
 	}
 	return nil
 }
 
-// resolve 把响应结算到对应的 Call 上
-func (this *Client) resolve(got *msg.Req) {
-	this.l.Lock()
-	call := this.takePendingLocked(got.Seq)
-	this.l.Unlock()
-	if call == nil {
-		return
-	}
-	if got.Err != "" {
-		var err error
-		if call.Msg.Flag.Has(flags.WrapError) {
-			err = fmt.Errorf("%w,%v", ErrServer, got.Err)
-		} else {
-			err = errors.New(got.Err)
-		}
-		call.Err = err
-	}
-	call.done()
-}
-
-// SetConn 换上新的连接，关闭旧连接并结算它欠的 pending。
-// 只在 connect 成功握手后调用；重连成功后旧连接上未完成的响应一并作废。
+// SetConn 在握手成功后安装新会话，并为已有的每个 topic 安排一次注册。
 func (this *Client) SetConn(conn *Conn) bool {
-	if this.closed.Load() {
-		return false
-	}
 	this.rwl.Lock()
-	defer this.rwl.Unlock()
-	this.l.Lock()
-	defer this.l.Unlock()
 	if this.closed.Load() {
+		this.rwl.Unlock()
 		return false
 	}
-	if c := this.conn; c != nil && c != conn {
-		c.CloseWithError(nil)
+	old := this.session.Load()
+	if old != nil && old.conn == conn {
+		this.rwl.Unlock()
+		return true
 	}
-	this.conn = conn
-	this.stopLocked(fmt.Errorf("%w,reset connection", ErrClient))
+	var s *session
+	if conn != nil {
+		s = newSession(this, conn)
+	}
+	this.session.Store(s)
+	// topics 只追加，已有条目的 tp 不变。锁外遍历本次快照即可。
+	topics := this.topics
+	this.rwl.Unlock()
+
+	if old != nil {
+		old.stop(connectionError(ErrClientConnReset))
+	}
+	if s != nil {
+		for _, entry := range topics {
+			go this.on(s, entry.tp.GetEventName())
+		}
+	}
 	return true
 }
 
-// disconnect 在连接结束时收尾：清掉 conn 指针并结算它欠的 pending。
-// 仅当当前连接就是 conn 时才处理，避免迟到的旧连接事件污染新连接。
+// disconnect 只摘除结束的那条连接，迟到的断线通知不影响新会话。
 func (this *Client) disconnect(conn *Conn) {
 	this.rwl.Lock()
-	defer this.rwl.Unlock()
-	this.l.Lock()
-	defer this.l.Unlock()
-
-	if c := this.conn; c != nil && c == conn {
-		this.conn = nil
-		this.stopLocked(fmt.Errorf("%w,connection lost", ErrClient))
+	s := this.session.Load()
+	if s == nil || s.conn != conn {
+		this.rwl.Unlock()
+		return
 	}
+	this.session.Store(nil)
+	this.rwl.Unlock()
+	s.stop(failure(ClientConnReset, "connection lost", ErrClientConnReset, ErrClient))
 }
 
 // Close 关闭客户端并终止重连循环，幂等。第一次调用返回关闭原因（ErrClient 包装），
 // 之后返回 nil。返回值仅是原因说明，关闭本身不会失败，可安全忽略。
 func (this *Client) Close() error {
-	return this.CloseWithErr(fmt.Errorf("%w shutdown", ErrClient))
+	return this.CloseWithErr(connectionError(ErrConnClosed))
 }
 
 // CloseWithErr 关闭客户端并指定关闭原因。幂等：只有第一个调用者真正执行关闭并
@@ -263,56 +241,13 @@ func (this *Client) CloseWithErr(err error) error {
 		err = ErrClient
 	}
 	this.rwl.Lock()
-	defer this.rwl.Unlock()
-	this.l.Lock()
-	defer this.l.Unlock()
-
+	s := this.session.Swap(nil)
+	this.rwl.Unlock()
 	this.cancel()
-	if this.conn != nil {
-		this.conn.Close()
-		this.conn = nil
-	}
-	this.stopLocked(fmt.Errorf("%w,%w client closed", ErrClient, err))
-	if this.callTimer != nil {
-		this.callTimer.Stop()
+	if s != nil {
+		s.stop(failure(ClientClosed, "client closed", ErrConnClosed, ErrClient, err))
 	}
 	return err
-}
-
-// stopLocked 必须持有 rwl 写锁与 l
-func (this *Client) stopLocked(err error) {
-	for seq := range this.pending {
-		call := this.takePendingLocked(seq)
-		call.Err = err
-		call.done()
-	}
-	this.pending = make(map[uint64]pendingCall)
-	for i := range this.topics {
-		this.topics[i].tp.IsRegistSuccess = false
-	}
-}
-
-// takePendingLocked 取走请求的结算权。调用方持有 l。
-func (this *Client) takePendingLocked(seq uint64) *Call {
-	pending, ok := this.pending[seq]
-	if !ok {
-		return nil
-	}
-	delete(this.pending, seq)
-	if pending.timeout != nil {
-		pending.timeout.Stop()
-	}
-	return pending.call
-}
-
-func (this *Client) failCall(seq uint64, err error) {
-	this.l.Lock()
-	call := this.takePendingLocked(seq)
-	this.l.Unlock()
-	if call != nil {
-		call.Err = err
-		call.done()
-	}
 }
 
 func (this *Client) parse(coderType coder.T, req_body_data []byte, req_args_count int, m *method) (argsValue []reflect.Value, err error) {
@@ -324,7 +259,7 @@ func (this *Client) parse(coderType coder.T, req_body_data []byte, req_args_coun
 		if i < req_args_count {
 			if rest, err = coder.Decode(coderType, rest, argValue.Interface()); err != nil {
 				ft := m.function.Type()
-				err = fmt.Errorf("%w,parse func[%v] body [%v] arg err:%w", ErrClient, ft, i, err)
+				err = Wrapf(RemoteDecodeError, err, "decode %v argument %d", ft, i)
 				return
 			}
 		}
@@ -333,22 +268,29 @@ func (this *Client) parse(coderType coder.T, req_body_data []byte, req_args_coun
 	return
 }
 
-func (this *Client) func_call(conn *Conn, req *msg.Req) {
+func (this *Client) func_call(conn *Conn, req *msg.Msg) {
 	et := req.EventName
-	res := &msg.Req{
-		T:         msgtype.Res,
-		Seq:       req.Seq,
-		EventName: et,
-		Flag:      req.Flag,
-	}
-	// 回调在独立 goroutine 执行。捕获 panic 后，沿原连接回传错误供服务端结算。
+	var errs []*Error
+	// runtime.Goexit 会执行 defer，但 recover 返回 nil，需单独记录回调流程是否完成。
+	completed := false
 	defer func() {
-		if r := recover(); r != nil {
+		r := recover()
+		if r != nil {
 			slog.Error("func_call panic", "event", et, "err", r)
-			res.Err = fmt.Errorf("%w,回调 panic:%v", ErrClient, r).Error()
-			if err := writeClientMessage(conn, res); err != nil {
-				slog.Error("func_call write res", "err", err)
-			}
+		}
+		if req.T == msgtype.Send {
+			return
+		}
+		res := &msg.Msg{T: msgtype.Res, Seq: req.Seq}
+		if r != nil {
+			setResponseError(res, Errf(RemoteHandlerPanic, "回调 panic:%v", r))
+		} else if !completed {
+			setResponseError(res, Err(RemoteInternal, "回调异常退出"))
+		} else if len(errs) > 0 {
+			setResponseError(res, aggregateErrors(errs, RemoteStandardError, RemoteAggregateError))
+		}
+		if err := writeClientMessage(conn, res); err != nil {
+			slog.Error("func_call write res", "err", err)
 		}
 	}()
 	this.rwl.RLock()
@@ -362,13 +304,14 @@ func (this *Client) func_call(conn *Conn, req *msg.Req) {
 	}
 	this.rwl.RUnlock()
 	if isHaveTP {
-		var errs []error
 		for _, e := range topics_tmp {
 			tp := e.tp
 			for _, method := range e.methods {
 				args, err := this.parse(req.Coder, req.Data, int(req.BodyCount), method)
 				if err != nil {
-					errs = append(errs, err)
+					if req.T != msgtype.Send {
+						errs = append(errs, callbackError(err))
+					}
 					continue
 				}
 				if tp.IsReg {
@@ -376,197 +319,108 @@ func (this *Client) func_call(conn *Conn, req *msg.Req) {
 				}
 				returnValues := method.function.Call(args)
 				err_value := returnValues[0]
-				if err_value.IsValid() && !err_value.IsNil() {
-					appendErr := err_value.Interface().(error)
+				if req.T != msgtype.Send && !err_value.IsNil() {
+					appendErr := callbackError(err_value.Interface().(error))
 					if req.Flag.Has(flags.WrapError) {
-						appendErr = fmt.Errorf("[client:%v,topic:%v,event:%s,err:%w]", *this.opt.name, tp.GetEventName(), et, appendErr)
+						appendErr.Msg = fmt.Sprintf("[client:%v,topic:%v,event:%s,err:%s]", *this.opt.name, tp.GetEventName(), et, appendErr.Msg)
 					}
 					errs = append(errs, appendErr)
 				}
 			}
 		}
-		if len(errs) > 0 {
-			res.Err = errors.Join(errs...).Error()
-		}
 	}
-
-	if err := writeClientMessage(conn, res); err != nil {
-		slog.Error("func_call write res", "err", err)
-	}
+	completed = true
 }
 
-func writeClientMessage(c *Conn, m *msg.Req) error {
+func writeClientMessage(c *Conn, m *msg.Msg) error {
 	if c == nil {
-		return fmt.Errorf("%w client connection is nil", ErrClient)
+		return connectionError(ErrClientNoConnect)
 	}
-	body, err := coder.Encode(coder.Msgp, nil, m)
+	body, err := encodeFrame(m)
 	if err != nil {
-		return fmt.Errorf("%w, err:%w", ErrClient, err)
+		return clientFailure(ClientEncodeError, "encode message", err)
 	}
-	return c.Write(body)
-
-}
-
-// regist_topic 在后台上报 topic。tp 为 nil 时上报当前所有未确认的订阅。
-func (this *Client) regist_topic(tp *topicEntry) {
-	if tp == nil { //regist_all
-		this.rwl.Lock()
-		defer this.rwl.Unlock()
-		for _, v := range this.topics {
-			if !v.tp.IsRegistSuccess {
-				go this.regist_topic_for(v)
-			}
+	if err := c.Write(body); err != nil {
+		if errors.Is(err, ErrConnClosed) || c.IsClosed() {
+			return failure(ClientClosed, err.Error(), ErrClient, ErrConnClosed, err)
 		}
-
-	} else { //regist_one
-		go this.regist_topic_for(tp)
+		return clientFailure(ClientInternal, "write message", err)
 	}
-}
-
-func (this *Client) regist_topic_for(topic *topicEntry) {
-	for {
-		err := this.regist_topic_one(topic)
-		if err == nil {
-			return
-		}
-		if errors.Is(err, ErrClientNoConnect) {
-			return
-		}
-		select {
-		case <-this.ctx.Done():
-			return
-		case <-time.After(500 * time.Millisecond):
-		}
-		slog.Error("regist_topic_for", "err", err)
-	}
-}
-
-func (this *Client) regist_topic_one(topic *topicEntry) error {
-	if topic == nil {
-		return nil
-	}
-	opt := SendOptions().SetTimeout(2 * time.Second)
-	opt.mergeClientOption(this.opt)
-	tp := topic.tp
-	name := tp.GetEventName()
-	call := <-this.send(msgtype.On, name, *opt).Done
-	if call.Err != nil {
-		return fmt.Errorf("%w, emit_on:[%v] err:%w", ErrClient, name, call.Err)
-	}
-	this.rwl.Lock()
-	defer this.rwl.Unlock()
-	this.l.Lock()
-	defer this.l.Unlock()
-	if call.conn != this.conn {
-		return fmt.Errorf("%w, emit_on:[%v] connection changed before registration was recorded", ErrClient, name)
-	}
-	tp.IsRegistSuccess = true
 	return nil
 }
 
-func (this *Client) send(t msgtype.T, en eventname.T, opt SendOption, args ...any) (call *Call) {
-	m := &msg.Req{
-		T:         t,
-		EventName: en,
-		Coder:     *opt.ct,
+// send 仅向当前连接入队，不分配序号、登记请求或启动超时计时。
+func (this *Client) send(en eventname.T, opt SendOption, args ...any) error {
+	m, err := this.buildReq(msgtype.Send, en, opt, args...)
+	if err != nil {
+		return err
 	}
-	// flag bit0：是否包装错误。默认 true（保持历史行为），SendOption 可覆盖。
-	// 这个 flag 随消息贯穿整条链路，控制远端监听者/服务端/发布者自身的错误包装。
-	if opt.wrap == nil || *opt.wrap {
-		m.Flag.With(flags.WrapError)
+	s := this.session.Load()
+	if this.closed.Load() {
+		return connectionError(ErrConnClosed)
 	}
-	call = NewCall(m)
-	if m.EventName == "" {
-		call.Err = fmt.Errorf("%w,%v", ErrClient, "event name empty")
-		call.done()
-		return
+	if s == nil {
+		return connectionError(ErrClientNoConnect)
 	}
-	// BodyCount 是 int8。超过 127 个参数会溢出成负数，
-	// 接收端 parse() 的 `i < req_args_count` 直接恒假，参数被静默丢掉。
-	// 与其悄悄错，不如在这里报错。
-	if len(args) > math.MaxInt8 {
-		call.Err = fmt.Errorf("%w,too many args:%d,limit %d", ErrClient, len(args), math.MaxInt8)
-		call.done()
-		return
-	}
-	m.BodyCount = int8(len(args))
-	m.Data = nil
-	if len(args) > 0 {
-		var err error
-		for _, arg := range args {
-			if m.Data, err = coder.Encode(m.Coder, m.Data, arg); err != nil {
-				err = fmt.Errorf("%w: %w", ErrClientEncode, err)
-				break
-			}
-		}
-		if err != nil {
-			m.Data = nil
-			call.Err = err
-			call.done()
-			return
-		}
-	}
-	var ttl time.Duration
-	if opt.timeout != nil {
-		ttl = *opt.timeout
-	}
-	this.sendCall(call, ttl)
-	return
+	return writeClientMessage(s.conn, &m)
 }
 
-func (this *Client) sendCall(call *Call, ttl time.Duration) error {
-	seq := this.seq.Add(1)
-	call.Msg.Seq = seq
-	this.l.Lock()
-	conn := this.conn
-	if this.closed.Load() || conn == nil {
-		this.l.Unlock()
-		err := fmt.Errorf("%w client connection is nil:%w", ErrClient, ErrClientNoConnect)
+// emitAsync 在业务参数编码完成后选择会话。登记后即使断线也不跨连接重发。
+func (this *Client) emitAsync(t msgtype.T, en eventname.T, opt SendOption, args ...any) *Call {
+	req, err := this.buildReq(t, en, opt, args...)
+	call := NewCall(&req)
+	if err != nil {
 		call.Err = err
 		call.done()
-		return err
+		return call
 	}
-	if call.Msg.T == msgtype.On {
-		call.conn = conn
+	s := this.session.Load()
+	if s == nil && this.closed.Load() {
+		call.Err = connectionError(ErrConnClosed)
+		call.done()
+		return call
 	}
-	this.pending[seq] = pendingCall{call: call}
-	this.l.Unlock()
-
-	if err := writeClientMessage(conn, call.Msg); err != nil {
-		this.failCall(seq, err)
-		return err
-	}
-	if ttl > 0 {
-		this.scheduleCallTimeout(seq, ttl)
-	}
-	return nil
+	s.sendCall(call)
+	return call
 }
 
-const wheelTick = 10 * time.Millisecond
-const maxWheelTTL = (1<<32 - 2) * wheelTick
+// buildReq 合并发送选项并编码参数。请求序号由会话在登记时分配。
+func (this *Client) buildReq(t msgtype.T, en eventname.T, opt SendOption, args ...any) (msg.Msg, error) {
+	opt.mergeClientOption(this.opt)
+	req := msg.Msg{T: t, EventName: en, Coder: *opt.ct}
+	if t != msgtype.Send && (opt.wrap == nil || *opt.wrap) {
+		req.Flag.With(flags.WrapError)
+	}
+	if en == "" {
+		return req, clientFailure(ClientInvalidArgs, "event name empty", nil)
+	}
+	// BodyCount 是 int8，溢出会导致接收端跳过参数解码。
+	if len(args) > math.MaxInt8 {
+		return req, clientFailure(ClientInvalidArgs, fmt.Sprintf("too many args:%d,limit %d", len(args), math.MaxInt8), nil)
+	}
+	req.BodyCount = int8(len(args))
+	for _, arg := range args {
+		data, err := coder.Encode(req.Coder, req.Data, arg)
+		if err != nil {
+			req.Data = nil
+			return req, clientFailure(ClientEncodeError, "encode argument", err)
+		}
+		req.Data = data
+	}
+	if t != msgtype.Send && opt.timeout != nil && *opt.timeout > 0 {
+		req.TimeOut = int64(*opt.timeout)
+	}
+	return req, nil
+}
 
-// scheduleCallTimeout 从入队成功后开始计时。若回包或断线已结算请求，则无需计时。
-func (this *Client) scheduleCallTimeout(seq uint64, ttl time.Duration) {
-	this.l.Lock()
-	defer this.l.Unlock()
-	pending, ok := this.pending[seq]
-	if !ok || this.closed.Load() {
+// on 构造一次注册请求，由指定会话负责发送和重试。
+func (this *Client) on(s *session, name eventname.T) {
+	opt := SendOptions().
+		SetTimeout(2 * time.Second)
+	req, err := this.buildReq(msgtype.On, name, *opt)
+	if err != nil {
+		slog.Error("build registration request", "topic", name, "err", err)
 		return
 	}
-
-	expire := func() {
-		this.failCall(seq, fmt.Errorf("%w: waiting for response: %w", ErrClient, context.DeadlineExceeded))
-	}
-	if ttl < wheelTick || ttl > maxWheelTTL {
-		// 时间轮以 10 ms 为一格。超出粒度或范围时用 Go 定时器。
-		pending.timeout = time.AfterFunc(ttl, expire)
-	} else {
-		if this.callTimer == nil {
-			this.callTimer = timer.NewTimer()
-			go this.callTimer.Run()
-		}
-		// 时间轮向下取整，先向上补齐一个时间片。
-		pending.timeout = this.callTimer.AfterFunc(ttl+wheelTick-1, expire)
-	}
-	this.pending[seq] = pending
+	s.on(req)
 }

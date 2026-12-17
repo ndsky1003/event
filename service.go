@@ -3,7 +3,6 @@ package event
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"slices"
 	"time"
 
@@ -59,20 +58,20 @@ func (this *service) handshake(ctx context.Context) error {
 
 	body, err := this.conn.Read(5 * time.Second)
 	if err != nil {
-		return fmt.Errorf("%w,read verify req:%w", ErrServer, err)
+		return serverFailure(ServerInternal, "read verify req", err)
 	}
 	var req msg.MsgVerifyReq
 	if _, err = coder.Decode(coder.Msgp, body, &req); err != nil {
-		return fmt.Errorf("%w,decode verify req:%w", ErrServer, err)
+		return serverFailure(ServerInternal, "decode verify req", err)
 	}
 
 	res := &msg.MsgVerifyRes{}
 	if *this.server.opt.secret != "" && req.Secret != *this.server.opt.secret {
-		res.Err = fmt.Errorf("%w,invalid secret", ErrServer).Error()
+		res.Err = "invalid secret"
 		if e := this.writeHandshakeRes(res); e != nil {
-			return fmt.Errorf("%w,write verify res:%w", ErrServer, e)
+			return e
 		}
-		return fmt.Errorf("%w,invalid secret,name:%s", ErrServer, req.Name)
+		return serverFailure(ClientUnauthorized, fmt.Sprintf("invalid secret,name:%s", req.Name), nil)
 	}
 	this.name = req.Name
 	return this.writeHandshakeRes(res)
@@ -81,39 +80,42 @@ func (this *service) handshake(ctx context.Context) error {
 func (this *service) writeHandshakeRes(res *msg.MsgVerifyRes) error {
 	body, err := coder.Encode(coder.Msgp, nil, res)
 	if err != nil {
-		return fmt.Errorf("%w,encode verify res:%w", ErrServer, err)
+		return serverFailure(ServerInternal, "encode verify res", err)
 	}
 	if err = this.conn.WriteToConn(5*time.Second, body); err != nil {
-		return fmt.Errorf("%w,write verify res:%w", ErrServer, err)
+		return serverFailure(ServerInternal, "write verify res", err)
 	}
 	return nil
 }
 
-// HandleMsg 解码业务帧，并以该 service 的连接 ID 同步分发。
-// 同步调用 server.handle 保证同一条连接上的注册、发布和响应按帧到达顺序处理。
+// HandleMsg 在同一连接上按收包顺序同步处理注册、投递和结算。
 func (this *service) HandleMsg(conn *Conn, body []byte) error {
-	var frame msg.Req
-	if _, err := coder.Decode(coder.Msgp, body, &frame); err != nil {
-		return fmt.Errorf("%w,decode body err:%w", ErrServer, err)
+	m, err := decodeFrame(body)
+	if err != nil {
+		return serverFailure(ServerInternal, "decode body", err)
 	}
-	switch frame.T {
-	case msgtype.On, msgtype.Req, msgtype.ReqRandOne, msgtype.ReqFastest, msgtype.Res:
-		this.server.handle(this.id, this.name, &frame)
+	switch m.T {
+	case msgtype.Res:
+		this.server.settle(this.id, this.name, m)
+	case msgtype.Send:
+		this.server.send(m)
+	case msgtype.On:
+		this.server.on(this.id, m)
 	default:
-		slog.Info("invalid msg", "msg", frame)
+		this.server.req(this.id, m)
 	}
 	return nil
 }
 
 // Write 编码后投递给 Conn 的发送队列。
 // 不再自己维护 sendChan：Conn 里已经有了，而且会攒批 writev。
-func (this *service) Write(m *msg.Req) error {
-	body, err := coder.Encode(coder.Msgp, nil, m)
+func (this *service) Write(m *msg.Msg) error {
+	body, err := encodeFrame(m)
 	if err != nil {
-		return fmt.Errorf("%w,encode msg err:%w", ErrServer, err)
+		return serverFailure(ServerInternal, "encode msg", err)
 	}
 	if err = this.conn.Write(body); err != nil {
-		return fmt.Errorf("%w,conn write err:%w", ErrServer, err)
+		return serverFailure(ServerDispatchFailed, "conn write", err)
 	}
 	return nil
 }
@@ -121,7 +123,7 @@ func (this *service) Write(m *msg.Req) error {
 // Close 关闭底层连接。幂等（Conn.Close 自身幂等）。
 func (this *service) Close() error {
 	if err := this.conn.Close(); err != nil {
-		return fmt.Errorf("%w,close conn err:%w", ErrServer, err)
+		return serverFailure(ServerInternal, "close conn", err)
 	}
 	return nil
 }

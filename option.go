@@ -71,7 +71,7 @@ func (this *ClientOption) SetCoderType(t coder.T) *ClientOption {
 	return this
 }
 
-// SetTimeout 设置客户端等待回包的默认超时，从请求入队后计时。t <= 0 时禁用客户端超时。
+// SetTimeout 设置请求的默认超时。正值同时用于客户端和服务端，非正值仅使用服务端默认超时。
 func (this *ClientOption) SetTimeout(t time.Duration) *ClientOption {
 	if this == nil {
 		return this
@@ -147,7 +147,7 @@ func (this *ServerOption) merge(opt *ServerOption) {
 	}
 }
 
-// SetTimeout 等待所有监听者响应的超时。t 是完整的 time.Duration，例如 10*time.Second，不是秒数。
+// SetTimeout 设置请求未指定正超时时，服务端等待监听者响应的默认时长。
 func (this *ServerOption) SetTimeout(t time.Duration) *ServerOption {
 	if this == nil {
 		return this
@@ -183,7 +183,7 @@ func SendOptions() *SendOption {
 	return &SendOption{}
 }
 
-// SetTimeout 覆盖本次发送的客户端等待超时，从请求入队后计时。t <= 0 时禁用。
+// SetTimeout 覆盖本次请求两端的超时。非正值禁用客户端计时，服务端使用默认超时。
 func (this *SendOption) SetTimeout(t time.Duration) *SendOption {
 	if this == nil {
 		return this
@@ -202,7 +202,7 @@ func (this *SendOption) SetCoderType(t coder.T) *SendOption {
 }
 
 // SetIsWrapError 设置本次发送是否包装错误，覆盖客户端的默认值。
-// 该值会写进 msg.Flag 随消息贯穿整条链路，控制远端监听者、服务端与发布者自身的错误包装。
+// 该值会写进 msg.Msg.Flag 随消息贯穿整条链路，控制远端监听者、服务端与发布者自身的错误包装。
 func (this *SendOption) SetIsWrapError(b bool) *SendOption {
 	if this == nil {
 		return this
@@ -233,7 +233,7 @@ func (this *SendOption) merge(opt *SendOption) {
 	}
 }
 
-func (this *SendOption) mergeClientOption(opt *ClientOption) {
+func (this *SendOption) mergeClientOption(opt *ClientOption) *SendOption {
 	if this.timeout == nil && opt.timeout != nil {
 		this.timeout = opt.timeout
 	}
@@ -243,4 +243,5 @@ func (this *SendOption) mergeClientOption(opt *ClientOption) {
 	if this.wrap == nil && opt.is_wrap_error != nil {
 		this.wrap = opt.is_wrap_error
 	}
+	return this
 }

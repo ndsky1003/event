@@ -13,11 +13,6 @@ type builder struct {
 	args   []any
 }
 
-func (this *builder) BuildMsgType(t msgtype.T) *builder {
-	this.t = t
-	return this
-}
-
 func (this *builder) BuildReq() *builder {
 	this.t = msgtype.Req
 	return this
@@ -48,13 +43,9 @@ func (this *builder) BuildArgs(args ...any) *builder {
 	return this
 }
 
-func (this *builder) Send() (call *Call) {
-	this.opt.mergeClientOption(this.client.opt)
-	if this.t == msgtype.Invalid {
-		this.t = msgtype.Req
-	}
-	call = this.client.send(this.t, this.en, this.opt, this.args...)
-	return
+// Send 始终广播通知。BuildReq 系列选项只影响 Emit 和 EmitAsync。
+func (this *builder) Send() error {
+	return this.client.send(this.en, this.opt, this.args...)
 }
 
 func (this *builder) Emit() (err error) {
@@ -63,5 +54,5 @@ func (this *builder) Emit() (err error) {
 }
 
 func (this *builder) EmitAsync() (call *Call) {
-	return this.Send()
+	return this.client.emitAsync(this.t, this.en, this.opt, this.args...)
 }

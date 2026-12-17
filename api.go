@@ -1,7 +1,6 @@
 package event
 
 import (
-	"errors"
 	"reflect"
 
 	"github.com/ndsky1003/event/v2/eventname"
@@ -9,15 +8,18 @@ import (
 	"github.com/ndsky1003/event/v2/topic"
 )
 
+// Send 广播通知，成功仅表示已进入本地发送队列。队列满时等待，不等待远端响应。
+func (this *Client) Send(en eventname.T, args ...any) error {
+	return this.send(en, SendOption{}, args...)
+}
+
 func (this *Client) Emit(en eventname.T, args ...any) error {
 	call := <-this.EmitAsync(en, args...).Done
 	return call.Err
 }
 
 func (this *Client) EmitAsync(en eventname.T, args ...any) (call *Call) {
-	opt := SendOptions()
-	opt.mergeClientOption(this.opt)
-	return this.send(msgtype.Req, en, *opt, args...)
+	return this.emitAsync(msgtype.Req, en, SendOption{}, args...)
 }
 
 // EmitSomeOne 随机选一个监听者投递（其余监听者不执行回调），等它返回。
@@ -28,9 +30,7 @@ func (this *Client) EmitSomeOne(en eventname.T, args ...any) error {
 }
 
 func (this *Client) EmitSomeOneAsnyc(en eventname.T, args ...any) *Call {
-	opt := SendOptions()
-	opt.mergeClientOption(this.opt)
-	return this.send(msgtype.ReqRandOne, en, *opt, args...)
+	return this.emitAsync(msgtype.ReqRandOne, en, SendOption{}, args...)
 }
 
 // EmitFastest 广播给所有监听者，谁先回包就用谁的结果。
@@ -42,9 +42,7 @@ func (this *Client) EmitFastest(en eventname.T, args ...any) error {
 }
 
 func (this *Client) EmitFastestAsync(en eventname.T, args ...any) *Call {
-	opt := SendOptions()
-	opt.mergeClientOption(this.opt)
-	return this.send(msgtype.ReqFastest, en, *opt, args...)
+	return this.emitAsync(msgtype.ReqFastest, en, SendOption{}, args...)
 }
 
 // EmitBatch 批量发布：并发发送同一事件的多个参数组合，等所有监听者都响应后返回。
@@ -66,8 +64,9 @@ func (this *Client) EmitBatch(en eventname.T, argsList ...[]any) []error {
 	return errs
 }
 
+// Builder 默认广播给全部监听者并等待所有响应。
 func (this *Client) Builder() *builder {
-	return &builder{client: this}
+	return &builder{client: this, t: msgtype.Req}
 }
 
 // On 在本地添加回调，由后台任务向服务端注册 topic。
@@ -75,41 +74,41 @@ func (this *Client) Builder() *builder {
 // 正则 topic 的回调首参必须是 []string，用于接收正则匹配结果。
 func (this *Client) On(t eventname.T, Func any) error {
 	if t == "" {
-		return errors.New("eventname must not empty")
+		return clientFailure(ClientInvalidArgs, "eventname must not empty", nil)
 	}
 	rv := reflect.ValueOf(Func)
 	if !rv.IsValid() {
-		return errors.New("regist func is nil")
+		return clientFailure(ClientInvalidArgs, "regist func is nil", nil)
 	}
 	if rv.Kind() != reflect.Func {
-		return errors.New("on a not func")
+		return clientFailure(ClientInvalidArgs, "on a not func", nil)
 	}
 	if rv.IsNil() {
-		return errors.New("regist func is nil")
+		return clientFailure(ClientInvalidArgs, "regist func is nil", nil)
 	}
 	rt := rv.Type()
 	if rt.NumOut() != 1 {
-		return errors.New("on regist func must has 1 return value")
+		return clientFailure(ClientReturnInvalid, "on regist func must has 1 return value", nil)
 	}
 	if rt.Out(0) != errType {
-		return errors.New("on regist func must has 1 return value of error")
+		return clientFailure(ClientReturnInvalid, "on regist func must has 1 return value of error", nil)
 	}
 	if rt.IsVariadic() {
-		return errors.New("variadic callbacks are not supported")
+		return clientFailure(ClientInvalidArgs, "variadic callbacks are not supported", nil)
 	}
 	inCount := rt.NumIn()
 	length := inCount
 	newtp, err := topic.New(t)
 	if err != nil {
-		return err
+		return clientFailure(ClientInvalidArgs, "invalid topic", err)
 	}
 	var inStart int
 	if newtp.IsReg {
 		if inCount < 1 {
-			return errors.New("regist reg Func, first param must exist")
+			return clientFailure(ClientInvalidArgs, "regist reg Func, first param must exist", nil)
 		}
 		if rt.In(0) != sliceType {
-			return errors.New("regist reg Func, first param must []string type")
+			return clientFailure(ClientInvalidArgs, "regist reg Func, first param must []string type", nil)
 		}
 		inStart = 1
 		inCount = inCount - 1
@@ -126,28 +125,19 @@ func (this *Client) On(t eventname.T, Func any) error {
 		argsCount: inCount,
 	}
 	this.rwl.Lock()
-	var isExist bool
-	var methods []*method
-	var existIdx int
-	for i := range this.topics {
-		if this.topics[i].tp.Equal(t) {
-			methods = append(this.topics[i].methods, mType)
-			existIdx = i
-			isExist = true
-			break
+	for _, entry := range this.topics {
+		if entry.tp.Equal(t) {
+			entry.methods = append(entry.methods, mType)
+			this.rwl.Unlock()
+			return nil
 		}
 	}
-	var append_topic *topicEntry
-	if isExist {
-		this.topics[existIdx].methods = methods
-	} else {
-		methods = []*method{mType}
-		append_topic = &topicEntry{tp: newtp, methods: methods}
-		this.topics = append(this.topics, append_topic)
-	}
+	this.topics = append(this.topics, &topicEntry{tp: newtp, methods: []*method{mType}})
+	// 与 SetConn 的订阅快照互斥。离线新增的订阅由下次建连负责。
+	s := this.session.Load()
 	this.rwl.Unlock()
-	if append_topic != nil {
-		this.regist_topic(append_topic)
+	if s != nil {
+		go this.on(s, t)
 	}
 	return nil
 }

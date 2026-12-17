@@ -1,0 +1,105 @@
+package event
+
+import (
+	"testing"
+
+	"github.com/ndsky1003/event/v2/coder"
+	"github.com/ndsky1003/event/v2/msg"
+	"github.com/ndsky1003/event/v2/msgtype"
+	"github.com/tinylib/msgp/msgp"
+)
+
+func TestRequestResponseFrames(t *testing.T) {
+	req := &msg.Msg{T: msgtype.Req, TimeOut: 12345678901, Seq: 7, EventName: "topic", Coder: coder.Raw}
+	body, err := encodeFrame(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ttl, _, err := msgp.ReadInt64Bytes(msgp.Locate("g", body))
+	if err != nil || ttl != req.TimeOut {
+		t.Fatalf("超时字段编码异常: %d, %v", ttl, err)
+	}
+	got, err := decodeFrame(body)
+	if err != nil || got == nil || got.TimeOut != req.TimeOut || got.T != req.T || got.Seq != req.Seq || got.EventName != req.EventName {
+		t.Fatalf("请求解码异常: %v", err)
+	}
+	body, err = encodeFrame(&msg.Msg{T: msgtype.Res, Seq: req.Seq})
+	if err != nil {
+		t.Fatal(err)
+	}
+	count, _, err := msgp.ReadMapHeaderBytes(body)
+	keys := []string{"t", "g", "e", "f", "q", "d", "c", "b"}
+	if err != nil || int(count) != len(keys) {
+		t.Fatalf("响应字段数异常: %d, %v", count, err)
+	}
+	for _, key := range keys {
+		if !msgp.HasKey(key, body) {
+			t.Fatalf("响应缺少字段 %q", key)
+		}
+	}
+	res, err := decodeFrame(body)
+	if err != nil || res == nil || res.T != msgtype.Res || res.Seq != req.Seq || res.BodyCount != 0 || res.Data != nil || responseError(res) != nil {
+		t.Fatalf("成功响应解码异常: %+v %v", res, err)
+	}
+}
+
+func TestMissingResponseFields(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fields map[string]any
+	}{
+		{"both", map[string]any{"t": msgtype.Res, "q": uint64(42)}},
+		{"count", map[string]any{"t": msgtype.Res, "q": uint64(42), "b": nil}},
+		{"data", map[string]any{"t": msgtype.Res, "q": uint64(42), "d": int8(0)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := coder.Encode(coder.Msgp, nil, tc.fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := &Client{}
+			s := newSession(c, nil)
+			c.session.Store(s)
+			call := NewCall(&msg.Msg{T: msgtype.On, Seq: 42, EventName: "invalid"})
+			s.pending[42] = pendingCall{call: call}
+			if err := c.HandleMsg(nil, body); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case got := <-call.Done:
+				requireCode(t, got.Err, ClientDecodeError)
+				if len(s.registered) != 0 || len(s.pending) != 0 {
+					t.Fatal("缺字段的响应未正确结算")
+				}
+			default:
+				t.Fatal("缺字段的响应没有结束等待")
+			}
+		})
+	}
+}
+
+func TestMalformedRegistrationResponse(t *testing.T) {
+	valid, err := Err(BusinessStandardError, "").MarshalMsg(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, res := range []msg.Msg{
+		{BodyCount: 1}, {BodyCount: 1, Data: []byte{0xc1}}, {BodyCount: 1, Data: []byte{0x80}},
+		{BodyCount: 1, Data: append(valid, 0)}, {BodyCount: 0, Data: valid}, {BodyCount: 2, Data: valid},
+	} {
+		res.T, res.Seq = msgtype.Res, 42
+		call := NewCall(&msg.Msg{T: msgtype.On, Seq: 42, EventName: "invalid"})
+		s := newSession(&Client{}, nil)
+		s.pending[42] = pendingCall{call: call}
+		s.resolve(&res)
+		select {
+		case got := <-call.Done:
+			requireCode(t, got.Err, ClientDecodeError)
+			if len(s.registered) != 0 || len(s.pending) != 0 {
+				t.Fatal("损坏的注册响应未正确结算")
+			}
+		default:
+			t.Fatal("无效响应没有完成请求")
+		}
+	}
+}

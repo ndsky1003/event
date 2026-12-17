@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -66,9 +67,7 @@ func serviceCount(srv *server) int {
 
 // isConnected 测试辅助：客户端当前是否有已握手成功、正在服务的连接。
 func isConnected(c *Client) bool {
-	c.l.Lock()
-	defer c.l.Unlock()
-	return c.conn != nil
+	return c.session.Load() != nil
 }
 
 func waitForRegistration(t *testing.T, c *Client) {
@@ -76,12 +75,18 @@ func waitForRegistration(t *testing.T, c *Client) {
 	waitFor(t, 5*time.Second, "服务端确认订阅", func() bool {
 		c.rwl.RLock()
 		defer c.rwl.RUnlock()
+		s := c.session.Load()
+		if s == nil {
+			return false
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		for _, entry := range c.topics {
-			if !entry.tp.IsRegistSuccess {
+			if _, ok := s.registered[entry.tp.GetEventName()]; !ok {
 				return false
 			}
 		}
-		return isConnected(c)
+		return true
 	})
 }
 
@@ -707,6 +712,7 @@ func TestDispatchFailureReleasesPending(t *testing.T) {
 	if err == nil {
 		t.Fatal("投递失败应该把错误回给发布者，结果 err=nil")
 	}
+	requireCode(t, err, ServerServiceNotFound)
 	t.Logf("投递失败快速返回：耗时=%v err=%v", cost.Round(time.Millisecond), err)
 }
 
@@ -789,6 +795,7 @@ func TestListenerDeathReleasesPending(t *testing.T) {
 		if c.Err == nil {
 			t.Fatal("监听者断线后应该回一个错误，结果 err=nil")
 		}
+		requireCode(t, c.Err, RemoteDisconnected)
 		if !strings.Contains(c.Err.Error(), "connection lost") {
 			t.Logf("错误内容: %v", c.Err)
 		}
@@ -801,6 +808,152 @@ func TestListenerDeathReleasesPending(t *testing.T) {
 		t.Logf("监听者断线立即结算: %v", c.Err)
 	case <-time.After(timeout * 2 / 5):
 		t.Fatalf("等了 %v 还没结果：监听者欠的响应没有被断线收尾", timeout*2/5)
+	}
+}
+
+func TestCallbackTypedNil(t *testing.T) {
+	addr, _ := startServer(t)
+	c := Dial(addr, ClientOptions().SetCheckInterval(20*time.Millisecond))
+	defer c.Close()
+	const name = "itest.typednil"
+	var ranNext atomic.Bool
+	if err := c.On(name, func() error {
+		var err *Error
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.On(name, func() error {
+		ranNext.Store(true)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForRegistration(t, c)
+	select {
+	case call := <-c.EmitAsync(name).Done:
+		requireCode(t, call.Err, RemoteInternal)
+		if !ranNext.Load() {
+			t.Fatal("类型化 nil 中断了后续回调")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("类型化 nil 未收到响应")
+	}
+}
+
+func TestCallbackGoexit(t *testing.T) {
+	addr, _ := startServer(t)
+	c := Dial(addr, ClientOptions().SetCheckInterval(20*time.Millisecond))
+	defer c.Close()
+	const name = "itest.goexit"
+	var ranNext atomic.Bool
+	if err := c.On(name, func() error {
+		runtime.Goexit()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.On(name, func() error {
+		ranNext.Store(true)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForRegistration(t, c)
+	select {
+	case call := <-c.EmitAsync(name).Done:
+		var detail *Error
+		if !errors.As(call.Err, &detail) || detail.Code != RemoteInternal {
+			t.Fatalf("期望 RemoteInternal，实际为 %v", call.Err)
+		}
+		if call.Res == nil || call.Res.BodyCount != 1 {
+			t.Fatalf("期望收到错误响应，实际为 %+v", call.Res)
+		}
+		if ranNext.Load() {
+			t.Fatal("Goexit 后仍执行了后续回调")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Goexit 后未收到响应")
+	}
+}
+
+func TestBuilderRequestModes(t *testing.T) {
+	addr, _ := startServer(t)
+	c := Dial(addr, ClientOptions().SetCheckInterval(20*time.Millisecond))
+	defer c.Close()
+	const name = "itest.builder"
+	if err := c.On(name, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	waitForRegistration(t, c)
+	b := c.Builder().BuildEventName(name)
+	check := func(b *builder, want msgtype.T) {
+		t.Helper()
+		select {
+		case call := <-b.EmitAsync().Done:
+			if call.Err != nil || call.Req.T != want || call.Res == nil {
+				t.Fatalf("期望 %v，收到 %v，响应 %v，错误 %v", want, call.Req.T, call.Res, call.Err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%v 未收到响应", want)
+		}
+	}
+	check(b, msgtype.Req)
+	check(b.BuildReqRandOne(), msgtype.ReqRandOne)
+	check(b.BuildReqFastest(), msgtype.ReqFastest)
+	check(b.BuildReq(), msgtype.Req)
+}
+
+func TestRequestTimeoutOverride(t *testing.T) {
+	addr, _ := startServer(t, ServerOptions().SetTimeout(60*time.Millisecond))
+	c := Dial(addr, ClientOptions().SetCheckInterval(20*time.Millisecond).SetTimeout(30*time.Millisecond))
+	defer c.Close()
+	if err := c.On("timeout.override", func() error {
+		time.Sleep(180 * time.Millisecond)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForRegistration(t, c)
+	send := func(ttl time.Duration) *Call {
+		t.Helper()
+		call := c.Builder().BuildEventName("timeout.override").
+			BuildSendOption(SendOptions().SetTimeout(ttl)).EmitAsync()
+		select {
+		case <-call.Done:
+			return call
+		case <-time.After(2 * time.Second):
+			t.Fatal("请求未结算")
+			return nil
+		}
+	}
+	if call := send(time.Second); call.Err != nil || call.Req.TimeOut != int64(time.Second) {
+		t.Fatalf("单次超时未覆盖两端默认值: %v", call.Err)
+	}
+	for _, ttl := range []time.Duration{0, -1} {
+		call := send(ttl)
+		requireCode(t, call.Err, ServerDeadlineExceeded)
+		if call.Req.TimeOut != 0 || call.Res == nil {
+			t.Fatal("禁用客户端计时后应使用服务端默认超时")
+		}
+	}
+}
+
+func TestClientTimeoutWithoutResponse(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{ctx: ctx, cancel: cancel, opt: ClientOptions().SetCoderType(coder.Msgp).SetTimeout(30 * time.Millisecond)}
+	defer c.Close()
+	socket, peer := net.Pipe()
+	defer peer.Close()
+	c.SetConn(New(ctx, socket, c))
+	select {
+	case call := <-c.EmitAsync("no.response").Done:
+		requireCode(t, call.Err, ClientDeadlineExceeded)
+		if call.Res != nil || !errors.Is(call.Err, context.DeadlineExceeded) {
+			t.Fatalf("本地超时结算异常: %v", call.Err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("未收到响应时客户端没有超时")
 	}
 }
 
@@ -834,12 +987,24 @@ func TestClientCallTimeout(t *testing.T) {
 	timed := pub.EmitAsync("itest.client-timeout")
 	select {
 	case <-timed.Done:
-		if !errors.Is(timed.Err, context.DeadlineExceeded) {
-			t.Fatalf("期望客户端超时，得到 %v", timed.Err)
+		// 两端使用同一时长，任一端都可能先超时。
+		if timed.Res == nil {
+			requireCode(t, timed.Err, ClientDeadlineExceeded)
+			if !errors.Is(timed.Err, context.DeadlineExceeded) {
+				t.Fatalf("客户端超时未保留原始错误: %v", timed.Err)
+			}
+		} else {
+			requireCode(t, timed.Err, ServerDeadlineExceeded)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("超时没有结算 Call")
 	}
+
+	waitFor(t, time.Second, "服务端按请求超时清理 pending", func() bool {
+		srv.l.Lock()
+		defer srv.l.Unlock()
+		return len(srv.pending) == 0
+	})
 
 	unlimited := pub.Builder().
 		BuildEventName("itest.client-timeout").
@@ -942,56 +1107,286 @@ func TestClientCloseInterruptsHandshake(t *testing.T) {
 	}
 }
 
-func TestRegistrationAckBeforeDisconnect(t *testing.T) {
+// 直接检查发送队列，避免服务端按连接去重掩盖重复注册。
+func TestConcurrentOnAndSetConn(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &Client{ctx: ctx, cancel: cancel, opt: ClientOptions().SetCoderType(coder.Msgp), pending: make(map[uint64]pendingCall)}
-	t.Cleanup(func() { _ = c.Close() })
+	c := &Client{ctx: ctx, cancel: cancel, opt: ClientOptions().SetCoderType(coder.Msgp)}
+	defer c.Close()
 	socket, peer := net.Pipe()
 	defer peer.Close()
-	original := New(ctx, socket, c)
-	defer original.Close()
-	c.conn = original
-	tp, err := topic.New("itest.registration-ack")
-	if err != nil {
-		t.Fatal(err)
+	conn := New(ctx, socket, c)
+	const count = 128
+	start := make(chan struct{})
+	results := make(chan error, count*2)
+	for i := range count * 2 {
+		go func() {
+			<-start
+			name := eventname.T(fmt.Sprintf("session.%d", i%count))
+			results <- c.On(name, func() error { return nil })
+		}()
 	}
-	entry := &topicEntry{tp: tp}
-	c.topics = []*topicEntry{entry}
+	close(start)
+	c.SetConn(conn)
+	for range count * 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := make(map[eventname.T]bool)
+	deadline := time.After(time.Second)
+	for range count {
+		select {
+		case f := <-conn.sendChan:
+			var req msg.Msg
+			_, err := coder.Decode(coder.Msgp, f.body, &req)
+			f.Release()
+			if err != nil || req.T != msgtype.On || seen[req.EventName] {
+				t.Fatalf("无效或重复注册: %+v, err=%v", req, err)
+			}
+			seen[req.EventName] = true
+			c.session.Load().resolve(&msg.Msg{T: msgtype.Res, Seq: req.Seq})
+		case <-deadline:
+			t.Fatalf("仅收到 %d/%d 个注册请求", len(seen), count)
+		}
+	}
+	waitForRegistration(t, c)
+	if n := c.seq.Load(); n != count {
+		t.Fatalf("期望 %d 个注册请求，收到 %d 个", count, n)
+	}
+}
 
-	done := make(chan error, 1)
-	c.rwl.Lock()
-	go func() { done <- c.regist_topic_one(entry) }()
-	var ack msg.Req
+type switchDuringEncode func()
+
+func (switchConn switchDuringEncode) MarshalMsg(b []byte) ([]byte, error) {
+	switchConn()
+	return append(b, 1), nil // MessagePack 正整数 1
+}
+
+func TestEmitSelectsSessionAfterEncoding(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{ctx: ctx, cancel: cancel, opt: ClientOptions().SetCoderType(coder.Msgp)}
+	defer c.Close()
+	connect := func() {
+		socket, peer := net.Pipe()
+		t.Cleanup(func() { peer.Close() })
+		if !c.SetConn(New(ctx, socket, c)) {
+			t.Fatal("安装连接失败")
+		}
+	}
+	connect()
+	old := c.session.Load()
+	call := c.EmitAsync("itest.encode", switchDuringEncode(connect))
+	current := c.session.Load()
+	if current == old {
+		t.Fatal("参数编码期间未切换会话")
+	}
 	select {
-	case f := <-original.sendChan:
-		_, err = coder.Decode(coder.Msgp, f.body, &ack)
-		f.Release()
+	case result := <-call.Done:
+		t.Fatalf("新连接收到请求前已结算: %v", result.Err)
+	case f := <-current.conn.sendChan:
+		defer f.Release()
+		var req msg.Msg
+		if _, err := coder.Decode(coder.Msgp, f.body, &req); err != nil {
+			t.Fatal(err)
+		}
+		if req.T != msgtype.Req || req.Seq != call.Req.Seq || req.BodyCount != 1 || len(req.Data) != 1 || req.Data[0] != 1 {
+			t.Fatalf("新连接收到意外请求: %+v", req)
+		}
+		current.resolve(&msg.Msg{T: msgtype.Res, Seq: req.Seq})
 	case <-time.After(time.Second):
-		err = errors.New("registration request was not sent")
+		t.Fatal("新连接未收到请求")
 	}
-	if err != nil {
-		c.rwl.Unlock()
-		t.Fatal(err)
-	}
-	c.resolve(&ack)
-	// 在注册协程能写入成功状态前，完成断线清理。
-	c.l.Lock()
-	c.conn = nil
-	c.stopLocked(ErrConnClosed)
-	c.l.Unlock()
-	c.rwl.Unlock()
-
 	select {
-	case err := <-done:
-		if !errors.Is(err, ErrClient) {
-			t.Fatalf("expected ErrClient after disconnect, got %v", err)
+	case result := <-call.Done:
+		if result.Err != nil || c.seq.Load() != 1 || len(current.conn.sendChan) != 0 {
+			t.Fatalf("请求应只发送一次并成功结算: seq=%d err=%v", c.seq.Load(), result.Err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("registration did not finish")
+		t.Fatal("新会话未结算请求")
 	}
-	if tp.IsRegistSuccess {
-		t.Fatal("stale acknowledgement marked the topic as registered")
+}
+
+func TestRegistrationRetryUsesFreshCall(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{ctx: ctx, cancel: cancel, opt: ClientOptions().SetCoderType(coder.Msgp)}
+	defer c.Close()
+	socket, peer := net.Pipe()
+	defer peer.Close()
+	conn := New(ctx, socket, c)
+	c.SetConn(conn)
+	s := c.session.Load()
+	const name = "itest.retry"
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.on(s, name)
+	}()
+	next := func() *Call {
+		t.Helper()
+		select {
+		case f := <-conn.sendChan:
+			defer f.Release()
+			var req msg.Msg
+			if _, err := coder.Decode(coder.Msgp, f.body, &req); err != nil {
+				t.Fatal(err)
+			}
+			s.mu.Lock()
+			call := s.pending[req.Seq].call
+			s.mu.Unlock()
+			if call == nil || req.T != msgtype.On || req.EventName != name {
+				t.Fatalf("注册请求异常: %+v", req)
+			}
+			return call
+		case <-time.After(2 * time.Second):
+			t.Fatal("未收到注册请求")
+			return nil
+		}
 	}
+	first := next()
+	seq := first.Req.Seq
+	retry := &msg.Msg{T: msgtype.Res, Seq: seq}
+	setResponseError(retry, Err(ServerInternal, "retry"))
+	s.resolve(retry)
+	second := next()
+	if first == second || first.Done == second.Done || first.Req.Seq != seq || second.Req.Seq <= seq || second.Err != nil {
+		t.Fatal("重试复用了上次注册的请求或结算状态")
+	}
+	s.resolve(&msg.Msg{T: msgtype.Res, Seq: second.Req.Seq})
+	select {
+	case <-done:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if _, ok := s.registered[name]; !ok || len(s.pending) != 0 {
+			t.Fatal("重试成功后注册状态或待结算请求异常")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("收到成功 ACK 后注册任务未退出")
+	}
+}
+
+func TestClientConnectionErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{ctx: ctx, cancel: cancel, opt: ClientOptions().SetCoderType(coder.Msgp)}
+	defer c.Close()
+	check := func(call *Call, want *Error) {
+		t.Helper()
+		select {
+		case result := <-call.Done:
+			var detail *Error
+			if !errors.As(result.Err, &detail) || detail.Code != want.Code {
+				t.Fatalf("期望错误码 %d，实际为 %v", want.Code, result.Err)
+			}
+			if !errors.Is(result.Err, ErrClient) || !errors.Is(result.Err, want) {
+				t.Fatalf("期望 ErrClient 和 %v，实际为 %v", want, result.Err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("请求未结算")
+		}
+	}
+	check(c.EmitAsync("offline"), ErrClientNoConnect)
+	socket, peer := net.Pipe()
+	defer peer.Close()
+	c.SetConn(New(ctx, socket, c))
+	old := c.session.Load()
+	c.SetConn(nil)
+	stale := NewCall(&msg.Msg{T: msgtype.Req})
+	old.sendCall(stale)
+	check(stale, ErrClientConnReset)
+	check(c.EmitAsync("offline"), ErrClientNoConnect)
+
+	socket, peer = net.Pipe()
+	defer peer.Close()
+	c.SetConn(New(ctx, socket, c))
+	pending := c.EmitAsync("pending")
+	cause := errors.New("shutdown for test")
+	c.CloseWithErr(cause)
+	check(pending, ErrConnClosed)
+	if !errors.Is(pending.Err, cause) {
+		t.Fatalf("关闭原因丢失: %v", pending.Err)
+	}
+	check(c.EmitAsync("closed"), ErrConnClosed)
+}
+
+func TestRegistrationAckBeforeDisconnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{ctx: ctx, cancel: cancel, opt: ClientOptions().SetCoderType(coder.Msgp).SetTimeout(time.Second)}
+	defer c.Close()
+	connect := func() *Conn {
+		socket, peer := net.Pipe()
+		t.Cleanup(func() { peer.Close() })
+		conn := New(ctx, socket, c)
+		if !c.SetConn(conn) {
+			t.Fatal("安装连接失败")
+		}
+		return conn
+	}
+	readRequest := func(conn *Conn) msg.Msg {
+		t.Helper()
+		select {
+		case f := <-conn.sendChan:
+			defer f.Release()
+			var req msg.Msg
+			if _, err := coder.Decode(coder.Msgp, f.body, &req); err != nil {
+				t.Fatal(err)
+			}
+			return req
+		case <-time.After(time.Second):
+			t.Fatal("未收到请求")
+			return msg.Msg{}
+		}
+	}
+	reply := func(conn *Conn, req msg.Msg) {
+		t.Helper()
+		body, err := coder.Encode(coder.Msgp, nil, &msg.Msg{T: msgtype.Res, Seq: req.Seq})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.HandleMsg(conn, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const name = "itest.registration-ack"
+	if err := c.On(name, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	original := connect()
+	first := readRequest(original)
+	reply(original, first)
+	waitForRegistration(t, c)
+	oldCall := c.EmitAsync(name)
+	readRequest(original)
+
+	replacement := connect()
+	select {
+	case result := <-oldCall.Done:
+		if !errors.Is(result.Err, ErrClient) || !errors.Is(result.Err, ErrClientConnReset) {
+			t.Fatalf("旧请求应收到连接切换错误，实际为 %v", result.Err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("旧会话未结算请求")
+	}
+	second := readRequest(replacement)
+	if second.T != msgtype.On || second.EventName != name || second.Seq <= oldCall.Req.Seq {
+		t.Fatalf("新连接未沿用递增序号重新注册: %+v", second)
+	}
+	// 即使旧连接发来了与新请求同序号的 ACK，也不能确认新会话的订阅。
+	reply(original, first)
+	reply(original, second)
+	c.disconnect(original)
+	s := c.session.Load()
+	if s == nil || s.conn != replacement {
+		t.Fatal("迟到的断线通知清除了新会话")
+	}
+	s.mu.Lock()
+	_, registered := s.registered[name]
+	_, pending := s.pending[second.Seq]
+	s.mu.Unlock()
+	if registered || !pending {
+		t.Fatal("旧连接的 ACK 影响了新会话")
+	}
+	reply(replacement, second)
+	waitForRegistration(t, c)
 }
 
 func TestCallbackRepliesOnReceivingConnection(t *testing.T) {
@@ -1005,7 +1400,7 @@ func TestCallbackRepliesOnReceivingConnection(t *testing.T) {
 			defer peer.Close()
 			original := New(ctx, socket, c)
 			defer original.Close()
-			c.conn = original
+			c.session.Store(newSession(c, original))
 
 			started, release := make(chan struct{}), make(chan struct{})
 			tp, err := topic.New("itest.callback-reply")
@@ -1021,7 +1416,7 @@ func TestCallbackRepliesOnReceivingConnection(t *testing.T) {
 				return nil
 			}
 			c.topics = []*topicEntry{{tp: tp, methods: []*method{{function: reflect.ValueOf(callback)}}}}
-			body, err := coder.Encode(coder.Msgp, nil, &msg.Req{
+			body, err := coder.Encode(coder.Msgp, nil, &msg.Msg{
 				T: msgtype.Req, Seq: 42, EventName: tp.GetEventName(),
 			})
 			if err != nil {
@@ -1040,21 +1435,17 @@ func TestCallbackRepliesOnReceivingConnection(t *testing.T) {
 			replacement := New(ctx, newSocket, nil)
 			defer replacement.Close()
 			// 保留旧连接，直接观察响应进了哪条连接的发送队列。
-			c.rwl.Lock()
-			c.l.Lock()
-			c.conn = replacement
-			c.l.Unlock()
-			c.rwl.Unlock()
+			c.session.Store(newSession(c, replacement))
 			close(release)
 
 			select {
 			case f := <-original.sendChan:
 				defer f.Release()
-				var reply msg.Req
+				var reply msg.Msg
 				if _, err := coder.Decode(coder.Msgp, f.body, &reply); err != nil {
 					t.Fatal(err)
 				}
-				if reply.Seq != 42 || reply.T != msgtype.Res || (reply.Err != "") != (name == "panic") {
+				if reply.Seq != 42 || reply.T != msgtype.Res || (responseError(&reply) != nil) != (name == "panic") {
 					t.Fatalf("收到意外响应: %+v", reply)
 				}
 			case f := <-replacement.sendChan:
@@ -1096,10 +1487,10 @@ func TestSettleIsIdempotent(t *testing.T) {
 
 	// 同一个 sid 结算三次：真实场景是"先收到它的 Res，之后它连接断了又触发断线收尾"
 	for i := 0; i < 3; i++ {
-		srv.settle(subSID, "dup-sub", &msg.Req{T: msgtype.Res, Seq: 999})
+		srv.settle(subSID, "dup-sub", &msg.Msg{T: msgtype.Res, Seq: 999})
 	}
 	// 重连后的 sid 不属于该请求的投递目标，不能占用剩余监听者的响应名额。
-	srv.settle(999997, "reconnected-sub", &msg.Req{T: msgtype.Res, Seq: 999})
+	srv.settle(999997, "reconnected-sub", &msg.Msg{T: msgtype.Res, Seq: 999})
 
 	srv.l.Lock()
 	left := sc.serverReqCount

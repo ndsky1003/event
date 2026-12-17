@@ -67,10 +67,8 @@ type server_call struct {
 	// （先收到 Res、之后连接又断了）就会把 uint64 计数减成负数，
 	// pending 永远等不到 0，只能靠 Timeout 收尾。
 	settled map[uint32]struct{}
-	errs    []error
-	// flag 原始请求的 flag 位（发布者发送时设置），服务端结算错误时用它
-	// 决定是否包装。监听者回包里的 flag 也是同一个值，这里存一份更稳：
-	// dispatch_failed / closeLocked 构造的结算消息没有上游 frame 可带 flag。
+	errs    []*Error
+	// 响应不携带请求标志，聚合时使用发布者的包装选项。
 	flag flags.T
 	// t 原始请求的消息类型。settleLocked 靠它区分 ReqFastest（谁先回谁赢，
 	// leftCount 没归零也要立即结算）与 Req（等所有监听者回包）。
@@ -86,7 +84,7 @@ func (this *server_call) hasTarget(sid uint32) bool {
 // pendingWrite 一条需要在锁外发出去的消息
 type pendingWrite struct {
 	sid uint32
-	m   *msg.Req
+	m   *msg.Msg
 }
 
 func NewServer(opts ...*ServerOption) *server {
@@ -262,7 +260,7 @@ func (this *server) Shutdown() error {
 	var errs []error
 	for _, l := range listeners {
 		if err := l.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("%w,close listener err:%w", ErrServer, err))
+			errs = append(errs, serverFailure(ServerInternal, "close listener", err))
 		}
 	}
 	// 等监听流程退出，确保所有 connWg.Add 已完成。
@@ -281,7 +279,7 @@ func (this *server) Shutdown() error {
 	this.tm.Stop()
 
 	if len(errs) > 0 {
-		return errors.Join(errs...)
+		return Wrap(ServerInternal, errors.Join(errs...))
 	}
 	return nil
 }
@@ -381,16 +379,14 @@ func (this *server) closeLocked(sid uint32, isCloseSon bool) (writes []pendingWr
 	// 这里扫全部 pending，而不是给每条连接维护一个"我欠着哪些 seq"的表：
 	// 断线是罕见路径，请求是热路径。per-request 维护那张表实测要付约 7% 吞吐
 	// （每个监听者两次 map 写），扫 pending 只在断线时付 O(pending × targets)。
-	e := fmt.Errorf("%w,service id:%d connection lost before response", ErrServer, sid)
+	e := Errf(RemoteDisconnected, "service id:%d connection lost before response", sid)
 	for seq, s_call := range this.pending {
 		if !s_call.hasTarget(sid) {
 			continue
 		}
-		if w := this.settleLocked(sid, s.name, &msg.Req{
-			T:   msgtype.Res,
-			Seq: seq,
-			Err: e.Error(),
-		}); w != nil {
+		frame := &msg.Msg{T: msgtype.Res, Seq: seq}
+		setResponseError(frame, e)
+		if w := this.settleLocked(sid, s.name, frame); w != nil {
 			writes = append(writes, *w)
 		}
 	}
@@ -401,21 +397,7 @@ func (this *server) closeLocked(sid uint32, isCloseSon bool) (writes []pendingWr
 	return
 }
 
-func (this *server) handle(sid uint32, sname string, frame *msg.Req) {
-	switch frame.T {
-	case msgtype.On:
-		this.on(sid, frame)
-	case msgtype.Req, msgtype.ReqRandOne, msgtype.ReqFastest:
-		this.req(sid, frame)
-	case msgtype.Res:
-		this.settle(sid, sname, frame)
-	default:
-		slog.Info("丢弃", "sid", sid, "name", sname, "msg", frame)
-	}
-
-}
-
-func (this *server) on(sid uint32, frame *msg.Req) {
+func (this *server) on(sid uint32, frame *msg.Msg) {
 	en := frame.EventName
 	tp, err := topic.New(en)
 	if err != nil {
@@ -451,7 +433,7 @@ func (this *server) on(sid uint32, frame *msg.Req) {
 	ts.sids[sid] = struct{}{}
 	s.addTopicLocked(ts)
 	this.l.Unlock()
-	this.write(sid, frame)
+	this.write(sid, &msg.Msg{T: msgtype.Res, Seq: frame.Seq})
 }
 
 // matchLocked 找出监听 et 的所有 topic 条目。
@@ -469,7 +451,33 @@ func (this *server) matchLocked(et eventname.T, fn func(ts *topicSids)) {
 	}
 }
 
-func (this *server) req(sid uint32, frame *msg.Req) {
+// targetsLocked 同一连接同时匹配普通和正则订阅时只投递一次。
+func (this *server) targetsLocked(et eventname.T) []uint32 {
+	seen := make(map[uint32]struct{})
+	var candidates []uint32
+	this.matchLocked(et, func(ts *topicSids) {
+		for lsid := range ts.sids {
+			if _, ok := seen[lsid]; ok {
+				continue
+			}
+			seen[lsid] = struct{}{}
+			candidates = append(candidates, lsid)
+		}
+	})
+	return candidates
+}
+
+// send 只广播，不跟踪投递结果。单个监听者投递失败不影响其余监听者。
+func (this *server) send(frame *msg.Msg) {
+	this.l.Lock()
+	targets := this.targetsLocked(frame.EventName)
+	this.l.Unlock()
+	for _, sid := range targets {
+		_ = this.write(sid, frame)
+	}
+}
+
+func (this *server) req(sid uint32, frame *msg.Msg) {
 	et := frame.EventName
 	server_seq := this.seq.Add(1)
 	origin_seq := frame.Seq
@@ -481,19 +489,9 @@ func (this *server) req(sid uint32, frame *msg.Req) {
 		flag:       frame.Flag,
 		t:          frame.T,
 	}
-	seen := make(map[uint32]struct{})
-	var candidates []uint32
 	this.l.Lock()
 	this.pending[server_seq] = s_call
-	this.matchLocked(et, func(ts *topicSids) {
-		for lsid := range ts.sids {
-			if _, ok := seen[lsid]; ok {
-				continue
-			}
-			seen[lsid] = struct{}{}
-			candidates = append(candidates, lsid)
-		}
-	})
+	candidates := this.targetsLocked(et)
 	// ReqRandOne 随机选一个监听者，只投递给它（其余不执行）；Req 仍是广播全部。
 	if frame.T == msgtype.ReqRandOne && len(candidates) > 1 {
 		candidates = []uint32{candidates[rand.IntN(len(candidates))]}
@@ -505,9 +503,12 @@ func (this *server) req(sid uint32, frame *msg.Req) {
 	}
 	isDone := s_call.serverReqCount > 0
 	if isDone {
-		// 定时器必须在锁内创建：res() 会在锁内读 s_call.tn 并 Stop，
-		// 锁外赋值与之竞争（TODO.md 第 2、3 条）。
-		s_call.tn = this.tm.AfterFunc(*this.opt.Timeout, func() {
+		// 请求指定的正超时优先。持锁安装定时器，避免与回包结算竞争。
+		ttl := time.Duration(frame.TimeOut)
+		if ttl <= 0 {
+			ttl = *this.opt.Timeout
+		}
+		s_call.tn = afterTimeout(this.tm, ttl, func() {
 			this.release_timeout(server_seq)
 		})
 	}
@@ -522,14 +523,10 @@ func (this *server) req(sid uint32, frame *msg.Req) {
 		}
 	}
 	if !isDone {
-		frame.T = msgtype.Res
-		frame.Seq = s_call.origin_seq
-		frame.Data = nil
-		frame.BodyCount = 0
 		this.l.Lock()
 		delete(this.pending, server_seq)
 		this.l.Unlock()
-		this.write(sid, frame)
+		this.write(sid, &msg.Msg{T: msgtype.Res, Seq: origin_seq})
 	}
 }
 
@@ -537,15 +534,17 @@ func (this *server) req(sid uint32, frame *msg.Req) {
 // 直接复用 settle 的计数递减与错误聚合，减到 0 就把结果写回发布者，
 // 不必再等 Timeout。
 func (this *server) dispatch_failed(sid uint32, server_seq uint64, e error) {
-	this.settle(sid, this.service_name(sid), &msg.Req{
-		T:   msgtype.Res,
-		Seq: server_seq,
-		Err: e.Error(),
-	})
+	frame := &msg.Msg{T: msgtype.Res, Seq: server_seq}
+	var detail *Error
+	if !errors.As(e, &detail) {
+		detail = Err(ServerDispatchFailed, e.Error())
+	}
+	setResponseError(frame, detail)
+	this.settle(sid, this.service_name(sid), frame)
 }
 
 // settle 结算一个监听者的响应（或"它永远不会回包"这件事）。
-func (this *server) settle(sid uint32, serviceName string, m *msg.Req) {
+func (this *server) settle(sid uint32, serviceName string, m *msg.Msg) {
 	this.l.Lock()
 	w := this.settleLocked(sid, serviceName, m)
 	this.l.Unlock()
@@ -556,7 +555,7 @@ func (this *server) settle(sid uint32, serviceName string, m *msg.Req) {
 }
 
 // settleLocked 必须在持 this.l 时调用。返回 nil 表示这次不用写回发布者。
-func (this *server) settleLocked(sid uint32, serviceName string, m *msg.Req) *pendingWrite {
+func (this *server) settleLocked(sid uint32, serviceName string, m *msg.Msg) *pendingWrite {
 	server_seq := m.Seq
 	s_call, ok := this.pending[server_seq]
 	if !ok || !s_call.hasTarget(sid) {
@@ -570,14 +569,11 @@ func (this *server) settleLocked(sid uint32, serviceName string, m *msg.Req) *pe
 	s_call.settled[sid] = struct{}{}
 	s_call.serverReqCount--
 	leftCount := s_call.serverReqCount
-	if e := m.Err; e != "" {
-		var ee error
+	if detail := responseError(m); detail != nil {
 		if s_call.flag.Has(flags.WrapError) {
-			ee = fmt.Errorf("Name:[%s],Err:[%s]", serviceName, e)
-		} else {
-			ee = errors.New(e)
+			detail.Msg = fmt.Sprintf("Name:[%s],Err:[%s]", serviceName, detail.Msg)
 		}
-		s_call.errs = append(s_call.errs, ee)
+		s_call.errs = append(s_call.errs, detail)
 	}
 	// 是否在锁外写回，必须在锁内用局部变量决定：
 	// 锁外再读 s_call.serverReqCount 会与其它 goroutine 的 -- 竞争，
@@ -587,10 +583,11 @@ func (this *server) settleLocked(sid uint32, serviceName string, m *msg.Req) *pe
 	if leftCount != 0 && s_call.t != msgtype.ReqFastest {
 		return nil
 	}
+	// 复用已结算的响应，清除监听端传入的请求字段。
+	*m = msg.Msg{T: msgtype.Res, Seq: s_call.origin_seq}
 	if len(s_call.errs) > 0 {
-		m.Err = errors.Join(s_call.errs...).Error()
+		setResponseError(m, aggregateErrors(s_call.errs, ServerStandardError, ServerAggregateError))
 	}
-	m.Seq = s_call.origin_seq
 	if s_call.tn != nil {
 		s_call.tn.Stop()
 	}
@@ -601,17 +598,17 @@ func (this *server) settleLocked(sid uint32, serviceName string, m *msg.Req) *pe
 // write 把消息投递给 sid，并把投递错误回给调用方。
 // 连接收尾由 handle_conn 负责，这里只负责"送没送出去"。
 // 返回值必须被关心 pending 计数的调用方（req）使用，其余调用方可以忽略。
-func (this *server) write(sid uint32, m *msg.Req) error {
+func (this *server) write(sid uint32, m *msg.Msg) error {
 	// Shutdown 之后不再投递：一是没意义，二是断连接时 closeLocked 会结算一批
 	// 欠着的响应，那些回包正好都要 write 出去，不在这里挡住就会刷一堆错误日志。
 	if this.closed.Load() {
-		return fmt.Errorf("%w,server shutdown", ErrServer)
+		return serverFailure(ServerServiceUnavailable, "server shutdown", nil)
 	}
 	this.l.Lock()
 	s, ok := this.services[sid]
 	this.l.Unlock()
 	if !ok {
-		return fmt.Errorf("%w,service id:%d not found", ErrServer, sid)
+		return serverFailure(ServerServiceNotFound, fmt.Sprintf("service id:%d not found", sid), nil)
 	}
 	if err := s.Write(m); err != nil {
 		slog.Error("write", "err", err)
@@ -642,11 +639,11 @@ func (this *server) release_timeout(server_seq uint64) {
 	this.l.Unlock()
 
 	if ok {
-		frame := &msg.Req{
+		frame := &msg.Msg{
 			T:   msgtype.Res,
 			Seq: s_call.origin_seq,
-			Err: fmt.Errorf("%w,timeout", ErrServer).Error(),
 		}
+		setResponseError(frame, Err(ServerDeadlineExceeded, "timeout waiting for listener"))
 		this.write(s_call.origin_sid, frame)
 	}
 }

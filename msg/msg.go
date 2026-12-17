@@ -28,26 +28,21 @@ type MsgVerifyRes struct {
 	Err string `msgpack:"e"`
 }
 
-type Req struct {
+// Msg 用于订阅、事件请求和响应，T 决定消息类型。
+// 响应只使用 T、Seq、BodyCount 和 Data。成功时计数为 0 且 Data 为空，
+// 失败时计数为 1 且 Data 为 Msgp 编码的 Error。
+type Msg struct {
 	T         msgtype.T   `msgpack:"t"`
-	EventName eventname.T `msgpack:"en"`
-	Flag      flags.T     `msgpack:"f"`  // 标志位，bit0 起逐个使用，其余留作扩展
-	Seq       uint64      `msgpack:"q"`  //本地请求序号
-	BodyCount int8        `msgpack:"bc"` // 超过这个数就是自讨苦吃
-	Coder     coder.T     `msgpack:"c"`  //事件参数的编码方式（Raw/JSON/Msgp）
+	TimeOut   int64       `msgpack:"g"` // 等待响应的时长（纳秒），非正值沿用服务端默认超时
+	EventName eventname.T `msgpack:"e"`
+	Flag      flags.T     `msgpack:"f"` // 标志位，bit0 起逐个使用，其余留作扩展
+	Seq       uint64      `msgpack:"q"` // 请求序号，响应沿用对应请求的序号
+	BodyCount int8        `msgpack:"d"` // 事件参数个数，最多 127 个
+	Coder     coder.T     `msgpack:"c"` // 事件参数的编码方式（Raw/JSON/Msgp）
 	Data      []byte      `msgpack:"b,allownil"`
-	Err       string      `msgpack:"e"` // error
 }
 
-type Res struct {
-	T     msgtype.T `msgpack:"t"`
-	Seq   uint64    `msgpack:"q"`
-	Code  uint16    `msgpack:"rc"`
-	Data  []byte    `msgpack:"b,allownil"`
-	Coder coder.T   `msgpack:"c"` //事件参数的编码方式（Raw/JSON/Msgp）
-}
-
-func (this *Req) String() string {
+func (this *Msg) String() string {
 	if this == nil {
 		return ""
 	}

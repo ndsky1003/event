@@ -9,10 +9,9 @@ import (
 
 // 引入这个概念是为了推广正则,有了正则就不用拓展组
 type Topic struct {
-	et              eventname.T
-	reg             *regexp.Regexp
-	IsReg           bool
-	IsRegistSuccess bool
+	et    eventname.T
+	reg   *regexp.Regexp
+	IsReg bool
 }
 
 func New(et eventname.T) (t *Topic, err error) {

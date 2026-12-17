@@ -1,6 +1,6 @@
 # event
 
-基于观察者模式的事件总线库：通过 TCP 在多个进程间做事件订阅/发布，典型场景是「多服务器配置文件检查」。消息框架（`Msg`）统一走 `coder.Msgp`，事件参数由 `Msg.Coder` 声明（默认 `coder.Msgp`，即 msgpack）。
+基于观察者模式的事件总线库：通过 TCP 在多个进程间做事件订阅/发布，典型场景是「多服务器配置文件检查」。请求和响应共用 `msg.Msg`，统一走 `coder.Msgp`，事件参数由 `msg.Msg.Coder` 声明（默认 `coder.Msgp`，即 msgpack）。
 
 ## 安装
 
@@ -88,7 +88,7 @@ local := event.Dial("unix:///tmp/event.sock") // 同机走 UDS
 
 | 方法 | 说明 | 默认 |
 | --- | --- | --- |
-| `SetTimeout(time.Duration)` | 等待所有监听者响应的超时 | `10s` |
+| `SetTimeout(time.Duration)` | 请求未指定正超时时，服务端等待监听者响应的默认时长 | `10s` |
 | `SetHeartInterval(time.Duration)` | 心跳间隔（传输层看门狗周期） | `20s` |
 | `SetSecret(string)` | 连接握手密钥，客户端需一致 | 空 |
 
@@ -112,6 +112,7 @@ if err := srv.Shutdown(); err != nil {
 
 - `event.Dial(url string, opts ...*ClientOption) *Client` — 创建客户端，内置自动重连（拨号/握手失败时指数退避）与心跳。`Dial` 是异步的，返回时连接可能还没建立。
 - `On(t eventname.T, Func any) error` — 向本地添加回调，由后台任务向服务端注册。离线时添加的订阅会在连上后注册。
+- `Send(en eventname.T, args ...any) error` — 广播通知，仅返回本地校验、编码和入队结果。
 - `Emit(en eventname.T, args ...any) error` — 发布，等所有监听者返回。
 - `EmitAsync(en eventname.T, args ...any) *Call` — 异步发布。
 - `EmitSomeOne(en eventname.T, args ...any) error` — 发布，随机选一个监听者投递（其余监听者不执行），等它返回。
@@ -119,7 +120,7 @@ if err := srv.Shutdown(); err != nil {
 - `EmitFastest(en eventname.T, args ...any) error` — 发布，广播给所有监听者，谁先返回用谁（所有监听者都会执行，仅适合无副作用/幂等场景）。
 - `EmitFastestAsync(en eventname.T, args ...any) *Call` — 异步版。
 - `EmitBatch(en eventname.T, argsList ...[]any) []error` — 批量发布：并发发送同一事件的多个参数组合，等全部响应后返回。相比逐个同步 `Emit` 快约一个数量级（batch 上限受发送队列容量 512 约束）。
-- `Builder() *builder` — 链式构建一次发送（可自定义消息类型/事件名/发送选项/参数），高级用法。
+- `Builder() *builder` — 链式设置投递方式、事件名、发送选项和参数。
 - `Close() error` — 彻底关闭：断开当前连接并停止重连，幂等。不用 `Close` 的话，客户端的重连 goroutine 与连接会一直存在。
 
 客户端选项 `event.ClientOptions()`：
@@ -130,7 +131,7 @@ if err := srv.Shutdown(); err != nil {
 | `SetSecret(string)` | 握手密钥 | 空 |
 | `SetCheckInterval(time.Duration)` | 断线重连间隔（指数退避的起点） | `2s` |
 | `SetHeartInterval(time.Duration)` | 心跳间隔 | `10s` |
-| `SetTimeout(time.Duration)` | 请求入队后等待回包的超时，可用 `SendOptions().SetTimeout` 单次覆盖 | 关闭 |
+| `SetTimeout(time.Duration)` | 客户端和服务端共用的请求超时，可用 `SendOptions().SetTimeout` 单次覆盖 | 关闭 |
 | `SetIsWrapError(bool)` | 是否包装错误来源（本次发送的默认值，可被 `Builder`/`SendOption` 覆盖） | `true` |
 | `SetCoderType(coder.T)` | 事件参数编码方式（`Raw`/`JSON`/`Msgp`） | `Msgp` |
 
@@ -144,7 +145,9 @@ if err := call.Err; err != nil {
 }
 ```
 
-`SetTimeout` 取正值时启用客户端超时，可用 `errors.Is(err, context.DeadlineExceeded)` 判断。超时只结束本地等待，远端已收到的事件仍可能继续执行。
+超时优先级为单次发送选项、客户端默认值、服务端默认值。正值随 `Msg.TimeOut` 以 `int64` 纳秒传输。客户端从入队后计时，服务端从开始等待监听者时计时。单次设置非正值会关闭客户端计时，服务端回退到自己的默认值。
+
+本地先超时会返回 `ClientDeadlineExceeded`，可用 `errors.Is(err, context.DeadlineExceeded)` 判断。服务端超时响应先到则返回 `ServerDeadlineExceeded`。已开始的回调仍可能继续执行。
 
 批量发布（并发发多条、等全部，比逐个同步 `Emit` 快一个数量级）：
 
@@ -161,13 +164,11 @@ for i, err := range errs {
 }
 ```
 
-### 三种发布模式
+### 发布模式
 
-同一个 topic 支持三种投递方式：
+需要执行结果时使用 Emit 系列。只需通知时使用 Send。
 
 ```go
-// 三选一：
-
 // ① Emit：广播给所有监听者，等全部回包，任一报错则聚合返回。
 err := client.Emit("job", data)
 
@@ -179,24 +180,30 @@ err = client.EmitSomeOne("job", data)
 //    注意：所有监听者都会执行回调（只取最快的一个），
 //    因此只适合无副作用 / 幂等场景（多副本读、冗余计算）。
 err = client.EmitFastest("job", data)
+
+// ④ Send 广播通知，不等待响应。
+err = client.Send("config.reload", version)
 ```
 
 | API | 消息类型 | 投递 | 返回时机 |
 | --- | --- | --- | --- |
+| `Send` | `Send` | 广播全部 | 本地发送队列入队 |
 | `Emit` | `Req` | 广播全部 | 所有监听者回包 |
 | `EmitSomeOne` | `ReqRandOne` | 随机一个 | 被选中的那个回包 |
 | `EmitFastest` | `ReqFastest` | 广播全部 | 最快的那个回包 |
 
+`Send` 返回 nil 仅表示已入队，队列满时会等待空位。无监听者、远端投递失败和回调错误都不会反馈给发送方。通知不登记 pending，响应超时和错误包装选项不生效。使用前请确保服务端和监听端均支持 `msgtype.Send`。
+
 ### Builder 链式发送
 
-`Builder()` 支持链式构建一次发送，可自定义消息类型、事件名、发送选项和参数：
+`Builder()` 默认广播并等待所有监听者响应，等同于 `BuildReq()`。可用 `BuildReqRandOne()` 随机投递给一个监听者，或用 `BuildReqFastest()` 广播并取最快响应。
 
 ```go
 // 异步：拿到 *Call 自己等 Done
 call := client.Builder().
     BuildEventName("db_op").
     BuildArgs(1, "hello").
-    Send()
+    EmitAsync()
 <-call.Done
 if err := call.Err; err != nil {
     // handle error
@@ -220,6 +227,9 @@ err = client.Builder().
     BuildEventName("db_op").
     BuildArgs(1, "hello").
     Emit()
+
+// Send 始终广播通知，BuildReq 系列只影响 Emit 和 EmitAsync。
+err = client.Builder().BuildEventName("config.reload").BuildArgs(version).Send()
 
 // 单次覆盖发送选项：本次不包装错误（覆盖 ClientOptions 的默认值）
 err = client.Builder().
@@ -281,27 +291,30 @@ QPS = 在途并发数 / 单条往返延迟
 
 ## 错误处理
 
-- 错误默认被包装以标明来源，可用 `errors.Is` 配合哨兵错误判断，如 `ErrClient`、`ErrServer`、`ErrClientEncode`、`ErrClientDecode`、`ErrConnClosed`（定义在 `err.go`）。
-- 是否包装由**发布者**在发送时决定：`ClientOptions().SetIsWrapError(bool)` 设默认值，`Builder`/`SendOption` 的 `SetIsWrapError(bool)` 覆盖单次发送。这个开关写进 `msg.Flag` 的 bit0 随消息贯穿整条链路，统一控制远端监听者、服务端与发布者自身对错误的包装。
+发布和订阅失败时，用 `errors.As` 获取 `*event.Error`，用 `errors.Is` 判断本地错误链中的哨兵错误。业务方从 1001 起定义自己的错误码。
+
+`Error()` 只返回消息。需要同时显示状态码时，调用 `Detail()`。例如，`fmt.Errorf("outer: %w", event.Err(1001, "missing"))` 经回调返回后，关闭来源包装时，发布端读取的消息为 `outer: missing`，完整描述为 `code=1001 msg=outer: missing`。直接把 `*event.Error` 作为属性传给 `slog` 也会记录完整描述。
 
 ```go
-// 默认包装（wrap=true）：错误里带完整来源链路
+const VersionConflict event.T = event.BusinessStandardError + 1
+
+// 监听端回调可返回 event.Err(VersionConflict, "版本冲突")。
 err := client.Emit("db_op", 1, "hello")
-// err 形如：
-//   ErrServer, Name:[sub], Err:[client:sub, topic:db_op, event:db_op, err:xxx]
-
-// 用 errors.Is 定位错误大类
-if errors.Is(err, event.ErrServer) {
-    // 服务端侧错误
+var detail *event.Error
+if errors.As(err, &detail) && detail.Code == VersionConflict {
+    log.Printf("版本冲突，trace=%s", detail.TraceID)
 }
-
-// 关闭包装（wrap=false）：拿到原始错误文本，链路信息被剥掉
-err = client.Builder().
-    BuildEventName("db_op").
-    BuildSendOption(event.SendOptions().SetIsWrapError(false)).
-    BuildArgs(1, "hello").
-    Emit()
+if errors.Is(err, event.ErrClientNoConnect) {
+    log.Print("客户端尚未连接")
+}
 ```
+
+- 单个回调失败时，发布端能读取错误码、消息、附加数据和追踪 ID。业务回调返回的普通 Go 错误使用 `BusinessStandardError`（1000），经 `%w` 包装的自定义错误仍保留原码。本地错误链不会跨网络传递。
+- 单个回调返回 `errors.Join` 时，只有一个分支就保留该错误的码和附加信息。多个分支全部为普通错误时使用 `BusinessStandardError`，含自定义错误时使用 `RemoteAggregateError`，并在文本中列出各自的业务码。外层用 `event.Errf` 显式指定的错误码优先。
+- 多个回调或监听者返回普通错误时，监听端和服务端分别合并为 `RemoteStandardError` 和 `ServerStandardError`。若包含自定义错误，则分别使用 `RemoteAggregateError` 和 `ServerAggregateError`。合并后仅保留各项错误文本。响应超过帧上限时返回 `ServerResponseTooLarge`。
+- 发布者可用 `ClientOptions().SetIsWrapError(false)` 关闭来源包装，或用 `SendOptions().SetIsWrapError(false)` 覆盖单次发送。关闭包装仍保留状态码。默认包装时可用 `errors.Is(err, event.ErrServer)` 判断服务端回传的错误。
+- 注册确认和事件响应的 `T` 为 `msgtype.Res`，序号对应原请求。成功时 `BodyCount=0`、`Data=nil`。失败时 `BodyCount=1`，`Data` 是完整的 Msgp 编码的 `msg.Error`，与请求参数的编码方式无关。
+- 收到 `Call.Done` 后可读取 `Call.Res` 和 `Call.Err`。本地校验失败、超时或断线等未收到响应的情况，`Call.Res` 为 nil。
 
 ## 注意事项
 
@@ -311,6 +324,6 @@ err = client.Builder().
 - 可选 msgp 快路径：对参数类型跑 `msgp` 生成 `*_gen.go` 后，**值类型参数**（`func(o Outer) error`）自动走 msgp（无反射，更快）；**指针类型参数**（`func(o *Outer) error`）仍走 msgpack（为支持 `nil`）。两者 struct 默认都编码成 map 格式，互通。
 - 整数解码**不校验溢出**：`Emit` 传的整数与回调入参位宽不一致会静默截断（如 `int64(300)` 解成 `int8` 得 `44`，不报错），请保证 `Emit` 传参与回调签名类型严格一致。
 - `Emit` 传 `nil` 指针会正确还原为 `nil`。
-- 单个事件的参数个数受 `Msg.BodyCount`（`int8`）限制，最多 127 个；超过会直接返回 `too many args` 错误，不会静默丢参数。
+- 单个事件的参数个数受 `msg.Msg.BodyCount`（`int8`）限制，最多 127 个；超过会直接返回 `too many args` 错误，不会静默丢参数。
 - **投递语义是 at-most-once**：没有匹配的监听者时，`Emit` 也会返回 `nil`。监听者收下请求后断线，发布者会拿到 `connection lost before response` 错误，事件是否已被处理无法确定，库不会自动重投。
 - 监听者断线时，它欠着的请求会被**立即**结算（错误里带 `connection lost before response`），不会让发布者干等 `SetTimeout`。
