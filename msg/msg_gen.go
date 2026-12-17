@@ -7,352 +7,6 @@ import (
 )
 
 // DecodeMsg implements msgp.Decodable
-func (z *Msg) DecodeMsg(dc *msgp.Reader) (err error) {
-	var field []byte
-	_ = field
-	var zb0001 uint32
-	zb0001, err = dc.ReadMapHeader()
-	if err != nil {
-		err = msgp.WrapError(err)
-		return
-	}
-	for zb0001 > 0 {
-		zb0001--
-		field, err = dc.ReadMapKeyPtr()
-		if err != nil {
-			err = msgp.WrapError(err)
-			return
-		}
-		switch msgp.UnsafeString(field) {
-		case "t":
-			err = z.T.DecodeMsg(dc)
-			if err != nil {
-				err = msgp.WrapError(err, "T")
-				return
-			}
-		case "en":
-			err = z.EventName.DecodeMsg(dc)
-			if err != nil {
-				err = msgp.WrapError(err, "EventName")
-				return
-			}
-		case "q":
-			z.Seq, err = dc.ReadUint64()
-			if err != nil {
-				err = msgp.WrapError(err, "Seq")
-				return
-			}
-		case "n":
-			z.Name, err = dc.ReadString()
-			if err != nil {
-				err = msgp.WrapError(err, "Name")
-				return
-			}
-		case "bc":
-			z.BodyCount, err = dc.ReadInt8()
-			if err != nil {
-				err = msgp.WrapError(err, "BodyCount")
-				return
-			}
-		case "c":
-			err = z.Coder.DecodeMsg(dc)
-			if err != nil {
-				err = msgp.WrapError(err, "Coder")
-				return
-			}
-		case "b":
-			if dc.IsNil() {
-				err = dc.ReadNil()
-				if err != nil {
-					err = msgp.WrapError(err, "Bytes")
-					return
-				}
-				z.Bytes = nil
-			} else {
-				z.Bytes, err = dc.ReadBytes(z.Bytes)
-				if err != nil {
-					err = msgp.WrapError(err, "Bytes")
-					return
-				}
-				if z.Bytes == nil {
-					z.Bytes = make([]byte, 0)
-				}
-			}
-		case "e":
-			z.Err, err = dc.ReadString()
-			if err != nil {
-				err = msgp.WrapError(err, "Err")
-				return
-			}
-		case "f":
-			z.Flag, err = dc.ReadUint8()
-			if err != nil {
-				err = msgp.WrapError(err, "Flag")
-				return
-			}
-		default:
-			err = dc.Skip()
-			if err != nil {
-				err = msgp.WrapError(err)
-				return
-			}
-		}
-	}
-	return
-}
-
-// EncodeMsg implements msgp.Encodable
-func (z *Msg) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 9
-	// write "t"
-	err = en.Append(0x89, 0xa1, 0x74)
-	if err != nil {
-		return
-	}
-	err = z.T.EncodeMsg(en)
-	if err != nil {
-		err = msgp.WrapError(err, "T")
-		return
-	}
-	// write "en"
-	err = en.Append(0xa2, 0x65, 0x6e)
-	if err != nil {
-		return
-	}
-	err = z.EventName.EncodeMsg(en)
-	if err != nil {
-		err = msgp.WrapError(err, "EventName")
-		return
-	}
-	// write "q"
-	err = en.Append(0xa1, 0x71)
-	if err != nil {
-		return
-	}
-	err = en.WriteUint64(z.Seq)
-	if err != nil {
-		err = msgp.WrapError(err, "Seq")
-		return
-	}
-	// write "n"
-	err = en.Append(0xa1, 0x6e)
-	if err != nil {
-		return
-	}
-	err = en.WriteString(z.Name)
-	if err != nil {
-		err = msgp.WrapError(err, "Name")
-		return
-	}
-	// write "bc"
-	err = en.Append(0xa2, 0x62, 0x63)
-	if err != nil {
-		return
-	}
-	err = en.WriteInt8(z.BodyCount)
-	if err != nil {
-		err = msgp.WrapError(err, "BodyCount")
-		return
-	}
-	// write "c"
-	err = en.Append(0xa1, 0x63)
-	if err != nil {
-		return
-	}
-	err = z.Coder.EncodeMsg(en)
-	if err != nil {
-		err = msgp.WrapError(err, "Coder")
-		return
-	}
-	// write "b"
-	err = en.Append(0xa1, 0x62)
-	if err != nil {
-		return
-	}
-	if z.Bytes == nil { // allownil: if nil
-		err = en.WriteNil()
-		if err != nil {
-			return
-		}
-	} else {
-		err = en.WriteBytes(z.Bytes)
-		if err != nil {
-			err = msgp.WrapError(err, "Bytes")
-			return
-		}
-	}
-	// write "e"
-	err = en.Append(0xa1, 0x65)
-	if err != nil {
-		return
-	}
-	err = en.WriteString(z.Err)
-	if err != nil {
-		err = msgp.WrapError(err, "Err")
-		return
-	}
-	// write "f"
-	err = en.Append(0xa1, 0x66)
-	if err != nil {
-		return
-	}
-	err = en.WriteUint8(z.Flag)
-	if err != nil {
-		err = msgp.WrapError(err, "Flag")
-		return
-	}
-	return
-}
-
-// MarshalMsg implements msgp.Marshaler
-func (z *Msg) MarshalMsg(b []byte) (o []byte, err error) {
-	o = msgp.Require(b, z.Msgsize())
-	// map header, size 9
-	// string "t"
-	o = append(o, 0x89, 0xa1, 0x74)
-	o, err = z.T.MarshalMsg(o)
-	if err != nil {
-		err = msgp.WrapError(err, "T")
-		return
-	}
-	// string "en"
-	o = append(o, 0xa2, 0x65, 0x6e)
-	o, err = z.EventName.MarshalMsg(o)
-	if err != nil {
-		err = msgp.WrapError(err, "EventName")
-		return
-	}
-	// string "q"
-	o = append(o, 0xa1, 0x71)
-	o = msgp.AppendUint64(o, z.Seq)
-	// string "n"
-	o = append(o, 0xa1, 0x6e)
-	o = msgp.AppendString(o, z.Name)
-	// string "bc"
-	o = append(o, 0xa2, 0x62, 0x63)
-	o = msgp.AppendInt8(o, z.BodyCount)
-	// string "c"
-	o = append(o, 0xa1, 0x63)
-	o, err = z.Coder.MarshalMsg(o)
-	if err != nil {
-		err = msgp.WrapError(err, "Coder")
-		return
-	}
-	// string "b"
-	o = append(o, 0xa1, 0x62)
-	if z.Bytes == nil { // allownil: if nil
-		o = msgp.AppendNil(o)
-	} else {
-		o = msgp.AppendBytes(o, z.Bytes)
-	}
-	// string "e"
-	o = append(o, 0xa1, 0x65)
-	o = msgp.AppendString(o, z.Err)
-	// string "f"
-	o = append(o, 0xa1, 0x66)
-	o = msgp.AppendUint8(o, z.Flag)
-	return
-}
-
-// UnmarshalMsg implements msgp.Unmarshaler
-func (z *Msg) UnmarshalMsg(bts []byte) (o []byte, err error) {
-	var field []byte
-	_ = field
-	var zb0001 uint32
-	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
-	if err != nil {
-		err = msgp.WrapError(err)
-		return
-	}
-	for zb0001 > 0 {
-		zb0001--
-		field, bts, err = msgp.ReadMapKeyZC(bts)
-		if err != nil {
-			err = msgp.WrapError(err)
-			return
-		}
-		switch msgp.UnsafeString(field) {
-		case "t":
-			bts, err = z.T.UnmarshalMsg(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "T")
-				return
-			}
-		case "en":
-			bts, err = z.EventName.UnmarshalMsg(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "EventName")
-				return
-			}
-		case "q":
-			z.Seq, bts, err = msgp.ReadUint64Bytes(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "Seq")
-				return
-			}
-		case "n":
-			z.Name, bts, err = msgp.ReadStringBytes(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "Name")
-				return
-			}
-		case "bc":
-			z.BodyCount, bts, err = msgp.ReadInt8Bytes(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "BodyCount")
-				return
-			}
-		case "c":
-			bts, err = z.Coder.UnmarshalMsg(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "Coder")
-				return
-			}
-		case "b":
-			if msgp.IsNil(bts) {
-				bts = bts[1:]
-				z.Bytes = nil
-			} else {
-				z.Bytes, bts, err = msgp.ReadBytesBytes(bts, z.Bytes)
-				if err != nil {
-					err = msgp.WrapError(err, "Bytes")
-					return
-				}
-				if z.Bytes == nil {
-					z.Bytes = make([]byte, 0)
-				}
-			}
-		case "e":
-			z.Err, bts, err = msgp.ReadStringBytes(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "Err")
-				return
-			}
-		case "f":
-			z.Flag, bts, err = msgp.ReadUint8Bytes(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "Flag")
-				return
-			}
-		default:
-			bts, err = msgp.Skip(bts)
-			if err != nil {
-				err = msgp.WrapError(err)
-				return
-			}
-		}
-	}
-	o = bts
-	return
-}
-
-// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
-func (z *Msg) Msgsize() (s int) {
-	s = 1 + 2 + z.T.Msgsize() + 3 + z.EventName.Msgsize() + 2 + msgp.Uint64Size + 2 + msgp.StringPrefixSize + len(z.Name) + 3 + msgp.Int8Size + 2 + z.Coder.Msgsize() + 2 + msgp.BytesPrefixSize + len(z.Bytes) + 2 + msgp.StringPrefixSize + len(z.Err) + 2 + msgp.Uint8Size
-	return
-}
-
-// DecodeMsg implements msgp.Decodable
 func (z *MsgVerifyReq) DecodeMsg(dc *msgp.Reader) (err error) {
 	var field []byte
 	_ = field
@@ -580,5 +234,572 @@ func (z *MsgVerifyRes) UnmarshalMsg(bts []byte) (o []byte, err error) {
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z MsgVerifyRes) Msgsize() (s int) {
 	s = 1 + 2 + msgp.StringPrefixSize + len(z.Err)
+	return
+}
+
+// DecodeMsg implements msgp.Decodable
+func (z *Req) DecodeMsg(dc *msgp.Reader) (err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, err = dc.ReadMapHeader()
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, err = dc.ReadMapKeyPtr()
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "t":
+			err = z.T.DecodeMsg(dc)
+			if err != nil {
+				err = msgp.WrapError(err, "T")
+				return
+			}
+		case "en":
+			err = z.EventName.DecodeMsg(dc)
+			if err != nil {
+				err = msgp.WrapError(err, "EventName")
+				return
+			}
+		case "f":
+			err = z.Flag.DecodeMsg(dc)
+			if err != nil {
+				err = msgp.WrapError(err, "Flag")
+				return
+			}
+		case "q":
+			z.Seq, err = dc.ReadUint64()
+			if err != nil {
+				err = msgp.WrapError(err, "Seq")
+				return
+			}
+		case "bc":
+			z.BodyCount, err = dc.ReadInt8()
+			if err != nil {
+				err = msgp.WrapError(err, "BodyCount")
+				return
+			}
+		case "c":
+			err = z.Coder.DecodeMsg(dc)
+			if err != nil {
+				err = msgp.WrapError(err, "Coder")
+				return
+			}
+		case "b":
+			if dc.IsNil() {
+				err = dc.ReadNil()
+				if err != nil {
+					err = msgp.WrapError(err, "Data")
+					return
+				}
+				z.Data = nil
+			} else {
+				z.Data, err = dc.ReadBytes(z.Data)
+				if err != nil {
+					err = msgp.WrapError(err, "Data")
+					return
+				}
+				if z.Data == nil {
+					z.Data = make([]byte, 0)
+				}
+			}
+		case "e":
+			z.Err, err = dc.ReadString()
+			if err != nil {
+				err = msgp.WrapError(err, "Err")
+				return
+			}
+		default:
+			err = dc.Skip()
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	return
+}
+
+// EncodeMsg implements msgp.Encodable
+func (z *Req) EncodeMsg(en *msgp.Writer) (err error) {
+	// map header, size 8
+	// write "t"
+	err = en.Append(0x88, 0xa1, 0x74)
+	if err != nil {
+		return
+	}
+	err = z.T.EncodeMsg(en)
+	if err != nil {
+		err = msgp.WrapError(err, "T")
+		return
+	}
+	// write "en"
+	err = en.Append(0xa2, 0x65, 0x6e)
+	if err != nil {
+		return
+	}
+	err = z.EventName.EncodeMsg(en)
+	if err != nil {
+		err = msgp.WrapError(err, "EventName")
+		return
+	}
+	// write "f"
+	err = en.Append(0xa1, 0x66)
+	if err != nil {
+		return
+	}
+	err = z.Flag.EncodeMsg(en)
+	if err != nil {
+		err = msgp.WrapError(err, "Flag")
+		return
+	}
+	// write "q"
+	err = en.Append(0xa1, 0x71)
+	if err != nil {
+		return
+	}
+	err = en.WriteUint64(z.Seq)
+	if err != nil {
+		err = msgp.WrapError(err, "Seq")
+		return
+	}
+	// write "bc"
+	err = en.Append(0xa2, 0x62, 0x63)
+	if err != nil {
+		return
+	}
+	err = en.WriteInt8(z.BodyCount)
+	if err != nil {
+		err = msgp.WrapError(err, "BodyCount")
+		return
+	}
+	// write "c"
+	err = en.Append(0xa1, 0x63)
+	if err != nil {
+		return
+	}
+	err = z.Coder.EncodeMsg(en)
+	if err != nil {
+		err = msgp.WrapError(err, "Coder")
+		return
+	}
+	// write "b"
+	err = en.Append(0xa1, 0x62)
+	if err != nil {
+		return
+	}
+	if z.Data == nil { // allownil: if nil
+		err = en.WriteNil()
+		if err != nil {
+			return
+		}
+	} else {
+		err = en.WriteBytes(z.Data)
+		if err != nil {
+			err = msgp.WrapError(err, "Data")
+			return
+		}
+	}
+	// write "e"
+	err = en.Append(0xa1, 0x65)
+	if err != nil {
+		return
+	}
+	err = en.WriteString(z.Err)
+	if err != nil {
+		err = msgp.WrapError(err, "Err")
+		return
+	}
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
+func (z *Req) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	// map header, size 8
+	// string "t"
+	o = append(o, 0x88, 0xa1, 0x74)
+	o, err = z.T.MarshalMsg(o)
+	if err != nil {
+		err = msgp.WrapError(err, "T")
+		return
+	}
+	// string "en"
+	o = append(o, 0xa2, 0x65, 0x6e)
+	o, err = z.EventName.MarshalMsg(o)
+	if err != nil {
+		err = msgp.WrapError(err, "EventName")
+		return
+	}
+	// string "f"
+	o = append(o, 0xa1, 0x66)
+	o, err = z.Flag.MarshalMsg(o)
+	if err != nil {
+		err = msgp.WrapError(err, "Flag")
+		return
+	}
+	// string "q"
+	o = append(o, 0xa1, 0x71)
+	o = msgp.AppendUint64(o, z.Seq)
+	// string "bc"
+	o = append(o, 0xa2, 0x62, 0x63)
+	o = msgp.AppendInt8(o, z.BodyCount)
+	// string "c"
+	o = append(o, 0xa1, 0x63)
+	o, err = z.Coder.MarshalMsg(o)
+	if err != nil {
+		err = msgp.WrapError(err, "Coder")
+		return
+	}
+	// string "b"
+	o = append(o, 0xa1, 0x62)
+	if z.Data == nil { // allownil: if nil
+		o = msgp.AppendNil(o)
+	} else {
+		o = msgp.AppendBytes(o, z.Data)
+	}
+	// string "e"
+	o = append(o, 0xa1, 0x65)
+	o = msgp.AppendString(o, z.Err)
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *Req) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, bts, err = msgp.ReadMapKeyZC(bts)
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "t":
+			bts, err = z.T.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "T")
+				return
+			}
+		case "en":
+			bts, err = z.EventName.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "EventName")
+				return
+			}
+		case "f":
+			bts, err = z.Flag.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Flag")
+				return
+			}
+		case "q":
+			z.Seq, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Seq")
+				return
+			}
+		case "bc":
+			z.BodyCount, bts, err = msgp.ReadInt8Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "BodyCount")
+				return
+			}
+		case "c":
+			bts, err = z.Coder.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Coder")
+				return
+			}
+		case "b":
+			if msgp.IsNil(bts) {
+				bts = bts[1:]
+				z.Data = nil
+			} else {
+				z.Data, bts, err = msgp.ReadBytesBytes(bts, z.Data)
+				if err != nil {
+					err = msgp.WrapError(err, "Data")
+					return
+				}
+				if z.Data == nil {
+					z.Data = make([]byte, 0)
+				}
+			}
+		case "e":
+			z.Err, bts, err = msgp.ReadStringBytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Err")
+				return
+			}
+		default:
+			bts, err = msgp.Skip(bts)
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z *Req) Msgsize() (s int) {
+	s = 1 + 2 + z.T.Msgsize() + 3 + z.EventName.Msgsize() + 2 + z.Flag.Msgsize() + 2 + msgp.Uint64Size + 3 + msgp.Int8Size + 2 + z.Coder.Msgsize() + 2 + msgp.BytesPrefixSize + len(z.Data) + 2 + msgp.StringPrefixSize + len(z.Err)
+	return
+}
+
+// DecodeMsg implements msgp.Decodable
+func (z *Res) DecodeMsg(dc *msgp.Reader) (err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, err = dc.ReadMapHeader()
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, err = dc.ReadMapKeyPtr()
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "t":
+			err = z.T.DecodeMsg(dc)
+			if err != nil {
+				err = msgp.WrapError(err, "T")
+				return
+			}
+		case "q":
+			z.Seq, err = dc.ReadUint64()
+			if err != nil {
+				err = msgp.WrapError(err, "Seq")
+				return
+			}
+		case "rc":
+			z.Code, err = dc.ReadUint16()
+			if err != nil {
+				err = msgp.WrapError(err, "Code")
+				return
+			}
+		case "b":
+			if dc.IsNil() {
+				err = dc.ReadNil()
+				if err != nil {
+					err = msgp.WrapError(err, "Data")
+					return
+				}
+				z.Data = nil
+			} else {
+				z.Data, err = dc.ReadBytes(z.Data)
+				if err != nil {
+					err = msgp.WrapError(err, "Data")
+					return
+				}
+				if z.Data == nil {
+					z.Data = make([]byte, 0)
+				}
+			}
+		case "c":
+			err = z.Coder.DecodeMsg(dc)
+			if err != nil {
+				err = msgp.WrapError(err, "Coder")
+				return
+			}
+		default:
+			err = dc.Skip()
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	return
+}
+
+// EncodeMsg implements msgp.Encodable
+func (z *Res) EncodeMsg(en *msgp.Writer) (err error) {
+	// map header, size 5
+	// write "t"
+	err = en.Append(0x85, 0xa1, 0x74)
+	if err != nil {
+		return
+	}
+	err = z.T.EncodeMsg(en)
+	if err != nil {
+		err = msgp.WrapError(err, "T")
+		return
+	}
+	// write "q"
+	err = en.Append(0xa1, 0x71)
+	if err != nil {
+		return
+	}
+	err = en.WriteUint64(z.Seq)
+	if err != nil {
+		err = msgp.WrapError(err, "Seq")
+		return
+	}
+	// write "rc"
+	err = en.Append(0xa2, 0x72, 0x63)
+	if err != nil {
+		return
+	}
+	err = en.WriteUint16(z.Code)
+	if err != nil {
+		err = msgp.WrapError(err, "Code")
+		return
+	}
+	// write "b"
+	err = en.Append(0xa1, 0x62)
+	if err != nil {
+		return
+	}
+	if z.Data == nil { // allownil: if nil
+		err = en.WriteNil()
+		if err != nil {
+			return
+		}
+	} else {
+		err = en.WriteBytes(z.Data)
+		if err != nil {
+			err = msgp.WrapError(err, "Data")
+			return
+		}
+	}
+	// write "c"
+	err = en.Append(0xa1, 0x63)
+	if err != nil {
+		return
+	}
+	err = z.Coder.EncodeMsg(en)
+	if err != nil {
+		err = msgp.WrapError(err, "Coder")
+		return
+	}
+	return
+}
+
+// MarshalMsg implements msgp.Marshaler
+func (z *Res) MarshalMsg(b []byte) (o []byte, err error) {
+	o = msgp.Require(b, z.Msgsize())
+	// map header, size 5
+	// string "t"
+	o = append(o, 0x85, 0xa1, 0x74)
+	o, err = z.T.MarshalMsg(o)
+	if err != nil {
+		err = msgp.WrapError(err, "T")
+		return
+	}
+	// string "q"
+	o = append(o, 0xa1, 0x71)
+	o = msgp.AppendUint64(o, z.Seq)
+	// string "rc"
+	o = append(o, 0xa2, 0x72, 0x63)
+	o = msgp.AppendUint16(o, z.Code)
+	// string "b"
+	o = append(o, 0xa1, 0x62)
+	if z.Data == nil { // allownil: if nil
+		o = msgp.AppendNil(o)
+	} else {
+		o = msgp.AppendBytes(o, z.Data)
+	}
+	// string "c"
+	o = append(o, 0xa1, 0x63)
+	o, err = z.Coder.MarshalMsg(o)
+	if err != nil {
+		err = msgp.WrapError(err, "Coder")
+		return
+	}
+	return
+}
+
+// UnmarshalMsg implements msgp.Unmarshaler
+func (z *Res) UnmarshalMsg(bts []byte) (o []byte, err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, bts, err = msgp.ReadMapHeaderBytes(bts)
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, bts, err = msgp.ReadMapKeyZC(bts)
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "t":
+			bts, err = z.T.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "T")
+				return
+			}
+		case "q":
+			z.Seq, bts, err = msgp.ReadUint64Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Seq")
+				return
+			}
+		case "rc":
+			z.Code, bts, err = msgp.ReadUint16Bytes(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Code")
+				return
+			}
+		case "b":
+			if msgp.IsNil(bts) {
+				bts = bts[1:]
+				z.Data = nil
+			} else {
+				z.Data, bts, err = msgp.ReadBytesBytes(bts, z.Data)
+				if err != nil {
+					err = msgp.WrapError(err, "Data")
+					return
+				}
+				if z.Data == nil {
+					z.Data = make([]byte, 0)
+				}
+			}
+		case "c":
+			bts, err = z.Coder.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Coder")
+				return
+			}
+		default:
+			bts, err = msgp.Skip(bts)
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	o = bts
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z *Res) Msgsize() (s int) {
+	s = 1 + 2 + z.T.Msgsize() + 2 + msgp.Uint64Size + 3 + msgp.Uint16Size + 2 + msgp.BytesPrefixSize + len(z.Data) + 2 + z.Coder.Msgsize()
 	return
 }

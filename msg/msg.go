@@ -7,6 +7,7 @@ import (
 
 	"github.com/ndsky1003/event/v2/coder"
 	"github.com/ndsky1003/event/v2/eventname"
+	"github.com/ndsky1003/event/v2/flags"
 	"github.com/ndsky1003/event/v2/msgtype"
 )
 
@@ -27,31 +28,26 @@ type MsgVerifyRes struct {
 	Err string `msgpack:"e"`
 }
 
-type Msg struct {
+type Req struct {
 	T         msgtype.T   `msgpack:"t"`
 	EventName eventname.T `msgpack:"en"`
-	Seq       uint64      `msgpack:"q"` //本地请求序号
-	Name      string      `msgpack:"n"`
+	Flag      flags.T     `msgpack:"f"`  // 标志位，bit0 起逐个使用，其余留作扩展
+	Seq       uint64      `msgpack:"q"`  //本地请求序号
 	BodyCount int8        `msgpack:"bc"` // 超过这个数就是自讨苦吃
 	Coder     coder.T     `msgpack:"c"`  //事件参数的编码方式（Raw/JSON/Msgp）
-	Bytes     []byte      `msgpack:"b,allownil"`
+	Data      []byte      `msgpack:"b,allownil"`
 	Err       string      `msgpack:"e"` // error
-	Flag      uint8       `msgpack:"f"` // 标志位，bit0 起逐个使用，其余留作扩展
 }
 
-// Flag 位定义。目前只用了 bit0，其余 7 位留作后续扩展。
-const (
-	// FlagWrapError bit0：是否包装错误。由发布者发送时设置，随消息贯穿
-	// 整条链路（远端监听者、服务端、发布者自身），统一决定各层是否包装错误。
-	FlagWrapError uint8 = 1 << iota
-)
-
-// IsWrapError 判断 flag 是否要求包装错误。
-func (this *Msg) IsWrapError() bool {
-	return this != nil && this.Flag&FlagWrapError != 0
+type Res struct {
+	T     msgtype.T `msgpack:"t"`
+	Seq   uint64    `msgpack:"q"`
+	Code  uint16    `msgpack:"rc"`
+	Data  []byte    `msgpack:"b,allownil"`
+	Coder coder.T   `msgpack:"c"` //事件参数的编码方式（Raw/JSON/Msgp）
 }
 
-func (this *Msg) String() string {
+func (this *Req) String() string {
 	if this == nil {
 		return ""
 	}

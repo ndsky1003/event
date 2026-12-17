@@ -961,7 +961,7 @@ func TestRegistrationAckBeforeDisconnect(t *testing.T) {
 	done := make(chan error, 1)
 	c.rwl.Lock()
 	go func() { done <- c.regist_topic_one(entry) }()
-	var ack msg.Msg
+	var ack msg.Req
 	select {
 	case f := <-original.sendChan:
 		_, err = coder.Decode(coder.Msgp, f.body, &ack)
@@ -1021,7 +1021,7 @@ func TestCallbackRepliesOnReceivingConnection(t *testing.T) {
 				return nil
 			}
 			c.topics = []*topicEntry{{tp: tp, methods: []*method{{function: reflect.ValueOf(callback)}}}}
-			body, err := coder.Encode(coder.Msgp, nil, &msg.Msg{
+			body, err := coder.Encode(coder.Msgp, nil, &msg.Req{
 				T: msgtype.Req, Seq: 42, EventName: tp.GetEventName(),
 			})
 			if err != nil {
@@ -1050,7 +1050,7 @@ func TestCallbackRepliesOnReceivingConnection(t *testing.T) {
 			select {
 			case f := <-original.sendChan:
 				defer f.Release()
-				var reply msg.Msg
+				var reply msg.Req
 				if _, err := coder.Decode(coder.Msgp, f.body, &reply); err != nil {
 					t.Fatal(err)
 				}
@@ -1096,10 +1096,10 @@ func TestSettleIsIdempotent(t *testing.T) {
 
 	// 同一个 sid 结算三次：真实场景是"先收到它的 Res，之后它连接断了又触发断线收尾"
 	for i := 0; i < 3; i++ {
-		srv.settle(subSID, "dup-sub", &msg.Msg{T: msgtype.Res, Seq: 999})
+		srv.settle(subSID, "dup-sub", &msg.Req{T: msgtype.Res, Seq: 999})
 	}
 	// 重连后的 sid 不属于该请求的投递目标，不能占用剩余监听者的响应名额。
-	srv.settle(999997, "reconnected-sub", &msg.Msg{T: msgtype.Res, Seq: 999})
+	srv.settle(999997, "reconnected-sub", &msg.Req{T: msgtype.Res, Seq: 999})
 
 	srv.l.Lock()
 	left := sc.serverReqCount

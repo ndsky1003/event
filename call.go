@@ -3,14 +3,14 @@ package event
 import "github.com/ndsky1003/event/v2/msg"
 
 type Call struct {
-	Msg  *msg.Msg
+	Msg  *msg.Req
 	Done chan *Call
 	Err  error
 
 	conn *Conn // 仅记录注册请求实际使用的连接。
 }
 
-func NewCall(m *msg.Msg) *Call {
+func NewCall(m *msg.Req) *Call {
 	if m == nil {
 		return nil
 	}

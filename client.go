@@ -16,6 +16,7 @@ import (
 	"github.com/antlabs/timer"
 	"github.com/ndsky1003/event/v2/coder"
 	"github.com/ndsky1003/event/v2/eventname"
+	"github.com/ndsky1003/event/v2/flags"
 	"github.com/ndsky1003/event/v2/msg"
 	"github.com/ndsky1003/event/v2/msgtype"
 )
@@ -176,7 +177,7 @@ func (this *Client) handshake(ctx context.Context, conn *Conn) error {
 // HandleMsg 结算服务端回包，或异步执行收到的业务请求。
 // 业务回调使用收到请求的连接写回响应。
 func (this *Client) HandleMsg(conn *Conn, body []byte) error {
-	var got msg.Msg
+	var got msg.Req
 	if _, err := coder.Decode(coder.Msgp, body, &got); err != nil {
 		return fmt.Errorf("%w,read body err:%w", ErrClientDecode, err)
 	}
@@ -192,7 +193,7 @@ func (this *Client) HandleMsg(conn *Conn, body []byte) error {
 }
 
 // resolve 把响应结算到对应的 Call 上
-func (this *Client) resolve(got *msg.Msg) {
+func (this *Client) resolve(got *msg.Req) {
 	this.l.Lock()
 	call := this.takePendingLocked(got.Seq)
 	this.l.Unlock()
@@ -201,7 +202,7 @@ func (this *Client) resolve(got *msg.Msg) {
 	}
 	if got.Err != "" {
 		var err error
-		if call.Msg.IsWrapError() {
+		if call.Msg.Flag.Has(flags.WrapError) {
 			err = fmt.Errorf("%w,%v", ErrServer, got.Err)
 		} else {
 			err = errors.New(got.Err)
@@ -332,9 +333,9 @@ func (this *Client) parse(coderType coder.T, req_body_data []byte, req_args_coun
 	return
 }
 
-func (this *Client) func_call(conn *Conn, req *msg.Msg) {
+func (this *Client) func_call(conn *Conn, req *msg.Req) {
 	et := req.EventName
-	res := &msg.Msg{
+	res := &msg.Req{
 		T:         msgtype.Res,
 		Seq:       req.Seq,
 		EventName: et,
@@ -365,7 +366,7 @@ func (this *Client) func_call(conn *Conn, req *msg.Msg) {
 		for _, e := range topics_tmp {
 			tp := e.tp
 			for _, method := range e.methods {
-				args, err := this.parse(req.Coder, req.Bytes, int(req.BodyCount), method)
+				args, err := this.parse(req.Coder, req.Data, int(req.BodyCount), method)
 				if err != nil {
 					errs = append(errs, err)
 					continue
@@ -377,7 +378,7 @@ func (this *Client) func_call(conn *Conn, req *msg.Msg) {
 				err_value := returnValues[0]
 				if err_value.IsValid() && !err_value.IsNil() {
 					appendErr := err_value.Interface().(error)
-					if req.IsWrapError() {
+					if req.Flag.Has(flags.WrapError) {
 						appendErr = fmt.Errorf("[client:%v,topic:%v,event:%s,err:%w]", *this.opt.name, tp.GetEventName(), et, appendErr)
 					}
 					errs = append(errs, appendErr)
@@ -394,7 +395,7 @@ func (this *Client) func_call(conn *Conn, req *msg.Msg) {
 	}
 }
 
-func writeClientMessage(c *Conn, m *msg.Msg) error {
+func writeClientMessage(c *Conn, m *msg.Req) error {
 	if c == nil {
 		return fmt.Errorf("%w client connection is nil", ErrClient)
 	}
@@ -464,7 +465,7 @@ func (this *Client) regist_topic_one(topic *topicEntry) error {
 }
 
 func (this *Client) send(t msgtype.T, en eventname.T, opt SendOption, args ...any) (call *Call) {
-	m := &msg.Msg{
+	m := &msg.Req{
 		T:         t,
 		EventName: en,
 		Coder:     *opt.ct,
@@ -472,7 +473,7 @@ func (this *Client) send(t msgtype.T, en eventname.T, opt SendOption, args ...an
 	// flag bit0：是否包装错误。默认 true（保持历史行为），SendOption 可覆盖。
 	// 这个 flag 随消息贯穿整条链路，控制远端监听者/服务端/发布者自身的错误包装。
 	if opt.wrap == nil || *opt.wrap {
-		m.Flag |= msg.FlagWrapError
+		m.Flag.With(flags.WrapError)
 	}
 	call = NewCall(m)
 	if m.EventName == "" {
@@ -489,17 +490,17 @@ func (this *Client) send(t msgtype.T, en eventname.T, opt SendOption, args ...an
 		return
 	}
 	m.BodyCount = int8(len(args))
-	m.Bytes = nil
+	m.Data = nil
 	if len(args) > 0 {
 		var err error
 		for _, arg := range args {
-			if m.Bytes, err = coder.Encode(m.Coder, m.Bytes, arg); err != nil {
+			if m.Data, err = coder.Encode(m.Coder, m.Data, arg); err != nil {
 				err = fmt.Errorf("%w: %w", ErrClientEncode, err)
 				break
 			}
 		}
 		if err != nil {
-			m.Bytes = nil
+			m.Data = nil
 			call.Err = err
 			call.done()
 			return

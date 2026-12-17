@@ -92,7 +92,7 @@ func (this *service) writeHandshakeRes(res *msg.MsgVerifyRes) error {
 // HandleMsg 解码业务帧，并以该 service 的连接 ID 同步分发。
 // 同步调用 server.handle 保证同一条连接上的注册、发布和响应按帧到达顺序处理。
 func (this *service) HandleMsg(conn *Conn, body []byte) error {
-	var frame msg.Msg
+	var frame msg.Req
 	if _, err := coder.Decode(coder.Msgp, body, &frame); err != nil {
 		return fmt.Errorf("%w,decode body err:%w", ErrServer, err)
 	}
@@ -107,7 +107,7 @@ func (this *service) HandleMsg(conn *Conn, body []byte) error {
 
 // Write 编码后投递给 Conn 的发送队列。
 // 不再自己维护 sendChan：Conn 里已经有了，而且会攒批 writev。
-func (this *service) Write(m *msg.Msg) error {
+func (this *service) Write(m *msg.Req) error {
 	body, err := coder.Encode(coder.Msgp, nil, m)
 	if err != nil {
 		return fmt.Errorf("%w,encode msg err:%w", ErrServer, err)
