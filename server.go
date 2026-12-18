@@ -571,7 +571,7 @@ func (this *server) settleLocked(sid uint32, serviceName string, m *msg.Msg) *pe
 	leftCount := s_call.serverReqCount
 	if detail := responseError(m); detail != nil {
 		if s_call.flag.Has(flags.WrapError) {
-			detail.Msg = fmt.Sprintf("Name:[%s],Err:[%s]", serviceName, detail.Msg)
+			detail.Msg = fmt.Sprintf("Name:[%s],listenerSID:%d,publisherSID:%d,publisherSeq:%d,Err:[%s]", serviceName, sid, s_call.origin_sid, s_call.origin_seq, detail.Msg)
 		}
 		s_call.errs = append(s_call.errs, detail)
 	}

@@ -78,6 +78,19 @@ func TestMissingResponseFields(t *testing.T) {
 	}
 }
 
+func TestZeroErrorCode(t *testing.T) {
+	raw := Err(0, "missing code")
+	var res msg.Msg
+	setResponseError(&res, callbackError(raw))
+	if got := responseError(&res); got == nil || got.Code != BusinessStandardError || got.Msg != raw.Msg {
+		t.Fatalf("零码回调错误应按普通业务错误回传，得到 %v", got)
+	}
+	setResponseError(&res, raw)
+	if got := responseError(&res); got == nil || got.Code != ClientDecodeError {
+		t.Fatalf("应拒绝网络响应中的零码错误，得到 %v", got)
+	}
+}
+
 func TestMalformedRegistrationResponse(t *testing.T) {
 	valid, err := Err(BusinessStandardError, "").MarshalMsg(nil)
 	if err != nil {

@@ -26,8 +26,6 @@ type T = msg.T
 type Error = msg.Error
 
 const (
-	Success = msg.Success
-
 	ClientInternal         = msg.ClientInternal
 	ClientStandardError    = msg.ClientStandardError
 	ClientUnauthorized     = msg.ClientUnauthorized
@@ -55,6 +53,7 @@ const (
 	RemoteHandlerPanic   = msg.RemoteHandlerPanic
 	RemoteDisconnected   = msg.RemoteDisconnected
 	RemoteAggregateError = msg.RemoteAggregateError
+	RemoteTimeout        = msg.RemoteTimeout
 
 	BusinessStandardError = msg.BusinessStandardError
 )
@@ -79,7 +78,7 @@ func Wrapf(code T, cause error, format string, args ...any) error {
 
 // failure 保留分类哨兵和底层原因，避免在错误文本中重复拼接状态码。
 func failure(code T, text string, causes ...error) *Error {
-	return Err(code, text).WithCause(errors.Join(causes...))
+	return Err(code, text).WithCause(causes...)
 }
 
 func clientFailure(code T, text string, cause error) *Error {
@@ -96,52 +95,49 @@ func serverFailure(code T, text string, cause error) *Error {
 	return failure(code, text, ErrServer, cause)
 }
 
-// 先沿单条错误链查找显式业务码或分支，避免 errors.As 将第一个分支的状态码用于整个调用。
+// callbackError 优先保留显式业务码，遇到多条分支时再聚合。
 func callbackError(err error) *Error {
 	for current := err; current != nil; current = errors.Unwrap(current) {
-		// error 接口可能持有 nil 指针，调用 Error 或 Unwrap 前先检查。
 		if v := reflect.ValueOf(current); v.Kind() == reflect.Pointer && v.IsNil() {
 			return Errf(RemoteInternal, "回调返回了类型化 nil 错误: %T", current)
 		}
 		switch e := current.(type) {
 		case *Error:
-			if e.Code == Success {
+			if e.Code == 0 {
 				return Err(BusinessStandardError, err.Error())
 			}
 			result := *e
 			result.Msg = err.Error()
 			return &result
 		case interface{ Unwrap() []error }:
-			children := e.Unwrap()
-			parts := make([]*Error, 0, len(children))
-			for _, child := range children {
-				if child != nil {
-					parts = append(parts, callbackError(child))
-				}
-			}
-			if len(parts) == 0 {
-				return Err(BusinessStandardError, err.Error())
-			}
-			result := aggregateErrors(parts, BusinessStandardError, RemoteAggregateError)
-			// 保留 %w 的前后文，只替换完整的 Join 文本，不逐项匹配业务消息。
-			text, joined := err.Error(), errors.Join(children...).Error()
-			if text == joined {
-				return result
-			}
-			if result.Msg == joined {
-				result.Msg = text
-				return result
-			}
-			// 多个 %w 或自定义包装可能重新排版各分支，此时单独列出明细。
-			if i := strings.LastIndex(text, joined); i >= 0 {
-				result.Msg = text[:i] + result.Msg + text[i+len(joined):]
-			} else {
-				result.Msg = text + "\n" + result.Msg
-			}
-			return result
+			return joinedCallbackError(err, e.Unwrap())
 		}
 	}
 	return Err(BusinessStandardError, err.Error())
+}
+
+func joinedCallbackError(err error, children []error) *Error {
+	parts := make([]*Error, 0, len(children))
+	for _, child := range children {
+		if child != nil {
+			parts = append(parts, callbackError(child))
+		}
+	}
+	if len(parts) == 0 {
+		return Err(BusinessStandardError, err.Error())
+	}
+
+	result := aggregateErrors(parts, BusinessStandardError, RemoteAggregateError)
+	text, joined := err.Error(), errors.Join(children...).Error()
+	// 保留外层包装。多个 %w 改变了排版时，将业务明细另起一行。
+	if result.Msg == joined {
+		result.Msg = text
+	} else if i := strings.LastIndex(text, joined); i >= 0 {
+		result.Msg = text[:i] + result.Msg + text[i+len(joined):]
+	} else {
+		result.Msg = text + "\n" + result.Msg
+	}
+	return result
 }
 
 // 单个错误完整保留。多个错误合并文本，避免把其中一个业务码当作整个调用的结果。
@@ -163,5 +159,5 @@ func aggregateErrors(errs []*Error, standard, aggregate T) *Error {
 }
 
 func connectionError(reason *Error) *Error {
-	return reason.WithCause(errors.Join(reason, ErrClient))
+	return reason.WithCause(reason, ErrClient)
 }

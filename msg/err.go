@@ -15,10 +15,8 @@ import (
 	"github.com/tinylib/msgp/msgp"
 )
 
-// T 是事件协议状态码。0 表示成功，非零表示失败。
+// T 是错误码。0 表示未设置，不能作为有效错误码传输。
 type T = uint16
-
-const Success T = 0
 
 // 400–499：发起请求的客户端。
 const (
@@ -55,6 +53,7 @@ const (
 	RemoteHandlerPanic                  // 回调发生 panic
 	RemoteDisconnected                  // 监听端在响应前断开连接
 	RemoteAggregateError                // 同一监听端多个回调失败，包含自定义错误
+	RemoteTimeout                       // 监听端等待回调超时
 )
 
 // BusinessStandardError 表示业务回调返回的普通 Go 错误。自定义业务码从 1001 起。
@@ -62,11 +61,11 @@ const BusinessStandardError T = 1000
 
 // Error 携带可序列化的错误码、错误信息和可选的业务上下文。
 type Error struct {
-	Code    T      `msgpack:"c"`          // 错误码 (用于程序逻辑判断，如 1001=UserNotFound)
-	Msg     string `msgpack:"m"`          // 错误信息 (用于日志和人类阅读)
-	Data    []byte `msgpack:"d,allownil"` // (可选) 附加数据，例如具体的校验失败字段
-	TraceID string `msgpack:"t"`          // (可选) 分布式追踪 ID
-	cause   error  `msgpack:"-"`          // 仅在本地保留原始错误。
+	Code    T       `msgpack:"c"`          // 错误码 (用于程序逻辑判断，如 1001=UserNotFound)
+	Msg     string  `msgpack:"m"`          // 错误信息 (用于日志和人类阅读)
+	Data    []byte  `msgpack:"d,allownil"` // (可选) 附加数据，例如具体的校验失败字段
+	TraceID string  `msgpack:"t"`          // (可选) 分布式追踪 ID
+	causes  []error `msgpack:"-"`          // 仅在本地保留原始错误。
 }
 
 // IsStandard 表示原始错误是普通 Go 错误。
@@ -82,6 +81,9 @@ func (e *Error) IsStandard() bool {
 func (e *Error) Error() string {
 	return e.Msg
 }
+
+// Unwrap 返回供 errors.Is 和 errors.As 遍历的本地错误。调用方请勿修改返回的切片。
+func (e *Error) Unwrap() []error { return e.causes }
 
 // Detail 返回包含状态码的完整错误描述。
 func (e *Error) Detail() string {
@@ -100,12 +102,11 @@ func Err(code T, msg string) *Error {
 // Errf 支持 fmt.Errorf 的 %w，错误文本随消息传输，错误链只在本地有效。
 func Errf(code T, format string, args ...any) *Error {
 	formatted := fmt.Errorf(format, args...)
-	cause := errors.Unwrap(formatted)
-	if _, multi := formatted.(interface{ Unwrap() []error }); multi {
-		// 保留多个 %w 对应的所有分支。
-		cause = formatted
+	e := Err(code, formatted.Error())
+	if multi, ok := formatted.(interface{ Unwrap() []error }); ok {
+		return e.WithCause(multi.Unwrap()...)
 	}
-	return &Error{Code: code, Msg: formatted.Error(), cause: cause}
+	return e.WithCause(errors.Unwrap(formatted))
 }
 
 // Wrap 为原始错误附加状态码。传入 nil 时返回 nil。
@@ -113,7 +114,7 @@ func Wrap(code T, cause error) error {
 	if cause == nil {
 		return nil
 	}
-	return &Error{Code: code, Msg: cause.Error(), cause: cause}
+	return Err(code, cause.Error()).WithCause(cause)
 }
 
 // Wrapf 在原始错误文本前添加上下文。传入 nil 时返回 nil。
@@ -121,27 +122,33 @@ func Wrapf(code T, cause error, format string, args ...any) error {
 	if cause == nil {
 		return nil
 	}
-	return &Error{Code: code, Msg: fmt.Sprintf(format, args...) + ": " + cause.Error(), cause: cause}
+	return Err(code, fmt.Sprintf(format, args...)+": "+cause.Error()).WithCause(cause)
 }
-
-// Unwrap 让 errors.Is 和 errors.As 可以沿本地错误链查找原始错误。
-func (e *Error) Unwrap() error { return e.cause }
 
 // 复用 Error 解码时，先清除上一次调用的本地错误链。
 type errorWire Error
 
 func (e *Error) UnmarshalMsg(b []byte) ([]byte, error) {
-	e.cause = nil
+	e.causes = nil
 	return (*errorWire)(e).UnmarshalMsg(b)
 }
 
 func (e *Error) DecodeMsg(r *msgp.Reader) error {
-	e.cause = nil
+	e.causes = nil
 	return (*errorWire)(e).DecodeMsg(r)
 }
 
-// WithCause 返回带本地错误链的副本，不修改共享哨兵或可序列化字段。
-func (e Error) WithCause(cause error) *Error {
-	e.cause = cause
+// WithCause 在副本上替换本地错误链，忽略 nil，不修改原错误或调用方的切片。
+func (e Error) WithCause(causes ...error) *Error {
+	e.causes = nil
+	for _, cause := range causes {
+		if cause == nil {
+			continue
+		}
+		if e.causes == nil {
+			e.causes = make([]error, 0, len(causes))
+		}
+		e.causes = append(e.causes, cause)
+	}
 	return &e
 }

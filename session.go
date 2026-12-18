@@ -94,11 +94,11 @@ func (s *session) resolve(got *msg.Msg) {
 	call.Res = got
 	if detail != nil {
 		if call.Req.Flag.Has(flags.WrapError) {
-			causes := []error{ErrServer, detail.Unwrap()}
+			causes := append([]error{ErrServer}, detail.Unwrap()...)
 			if (detail.Code >= RemoteStandardError && detail.Code < RemoteStandardError+100) || detail.Code >= BusinessStandardError {
 				causes = append(causes, ErrRemoteClient)
 			}
-			detail = detail.WithCause(errors.Join(causes...))
+			detail = detail.WithCause(causes...)
 		}
 		call.Err = detail
 	}

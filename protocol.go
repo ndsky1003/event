@@ -66,7 +66,7 @@ func responseError(res *msg.Msg) *Error {
 	}
 	var detail Error
 	rest, err := detail.UnmarshalMsg(res.Data)
-	if err != nil || len(rest) != 0 || detail.Code == Success {
+	if err != nil || len(rest) != 0 || detail.Code == 0 {
 		return clientFailure(ClientDecodeError, "invalid response error", err)
 	}
 	return &detail

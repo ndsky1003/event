@@ -174,9 +174,9 @@ func (this *ServerOption) SetSecret(secret string) *ServerOption {
 }
 
 type SendOption struct {
-	timeout *time.Duration
-	ct      *coder.T
-	wrap    *bool
+	timeout     *time.Duration
+	ct          *coder.T
+	is_wrap_err *bool
 }
 
 func SendOptions() *SendOption {
@@ -207,7 +207,7 @@ func (this *SendOption) SetIsWrapError(b bool) *SendOption {
 	if this == nil {
 		return this
 	}
-	this.wrap = &b
+	this.is_wrap_err = &b
 	return this
 }
 
@@ -228,8 +228,8 @@ func (this *SendOption) merge(opt *SendOption) {
 	if opt.ct != nil {
 		this.ct = opt.ct
 	}
-	if opt.wrap != nil {
-		this.wrap = opt.wrap
+	if opt.is_wrap_err != nil {
+		this.is_wrap_err = opt.is_wrap_err
 	}
 }
 
@@ -240,8 +240,8 @@ func (this *SendOption) mergeClientOption(opt *ClientOption) *SendOption {
 	if this.ct == nil && opt.coder_type != nil {
 		this.ct = opt.coder_type
 	}
-	if this.wrap == nil && opt.is_wrap_error != nil {
-		this.wrap = opt.is_wrap_error
+	if this.is_wrap_err == nil && opt.is_wrap_error != nil {
+		this.is_wrap_err = opt.is_wrap_error
 	}
 	return this
 }

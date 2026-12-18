@@ -987,14 +987,17 @@ func TestClientCallTimeout(t *testing.T) {
 	timed := pub.EmitAsync("itest.client-timeout")
 	select {
 	case <-timed.Done:
-		// 两端使用同一时长，任一端都可能先超时。
+		// 发布端、服务端和监听端独立计时，任一方的超时都可能先结算。
 		if timed.Res == nil {
 			requireCode(t, timed.Err, ClientDeadlineExceeded)
 			if !errors.Is(timed.Err, context.DeadlineExceeded) {
 				t.Fatalf("客户端超时未保留原始错误: %v", timed.Err)
 			}
 		} else {
-			requireCode(t, timed.Err, ServerDeadlineExceeded)
+			var detail *Error
+			if !errors.As(timed.Err, &detail) || (detail.Code != ServerDeadlineExceeded && detail.Code != RemoteTimeout) {
+				t.Fatalf("期望服务端或监听端超时，得到 %v", timed.Err)
+			}
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("超时没有结算 Call")

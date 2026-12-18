@@ -65,8 +65,11 @@ func TestWrapError(t *testing.T) {
 	} {
 		var detail *Error
 		var pathErr *fs.PathError
-		if !errors.As(err, &detail) || detail.Code != ClientInternal || !errors.As(err, &pathErr) || pathErr != cause || errors.Unwrap(err) != cause || !errors.Is(err, io.EOF) {
+		if !errors.As(err, &detail) || detail.Code != ClientInternal || !errors.As(err, &pathErr) || pathErr != cause || !errors.Is(err, io.EOF) {
 			t.Fatalf("未保留错误链: %v", err)
+		}
+		if children := detail.Unwrap(); len(children) != 1 || children[0] != cause {
+			t.Fatalf("单个底层错误异常: %v", children)
 		}
 	}
 	if got := Wrapf(ClientStandardError, io.EOF, "read %d", 42).Error(); got != "read 42: EOF" {
@@ -75,6 +78,25 @@ func TestWrapError(t *testing.T) {
 	multi := Errf(ServerInternal, "%w / %w", io.EOF, ErrConnClosed)
 	if !errors.Is(multi, io.EOF) || !errors.Is(multi, ErrConnClosed) {
 		t.Fatal("多个 %w 应保留所有错误")
+	}
+	if children := multi.Unwrap(); len(children) != 2 || children[0] != io.EOF || children[1] != ErrConnClosed {
+		t.Fatalf("多个 %%w 应直接保留各分支: %v", children)
+	}
+}
+
+func TestWithCause(t *testing.T) {
+	pathErr := &fs.PathError{Op: "read", Path: "config", Err: io.EOF}
+	input := []error{nil, ErrClient, nil, pathErr}
+	base := Err(ClientInternal, "read").WithCause(ErrConnClosed)
+	got := base.WithCause(input...)
+	input[1] = nil
+	var found *fs.PathError
+	if len(got.Unwrap()) != 2 || !errors.Is(got, ErrClient) || !errors.Is(got, io.EOF) ||
+		!errors.As(got, &found) || found != pathErr {
+		t.Fatalf("未保留独立的非空错误分支: %v", got.Unwrap())
+	}
+	if errors.Is(got, ErrConnClosed) || !errors.Is(base, ErrConnClosed) || len(base.WithCause(nil).Unwrap()) != 0 {
+		t.Fatal("替换或清空错误链时影响了原错误")
 	}
 }
 
@@ -89,13 +111,13 @@ func TestWrappedErrorWire(t *testing.T) {
 		t.Fatalf("本地错误链不应改变编码: %v", err)
 	}
 	for _, stream := range []bool{false, true} {
-		dst := Errf(ClientInternal, "previous: %w", ErrClient)
+		dst := Err(ClientInternal, "previous").WithCause(ErrClient, ErrServer)
 		if stream {
 			err = dst.DecodeMsg(msgp.NewReader(bytes.NewReader(data)))
 		} else {
 			_, err = dst.UnmarshalMsg(data)
 		}
-		if err != nil || dst.Code != src.Code || dst.Msg != "update: EOF" || errors.Unwrap(dst) != nil {
+		if err != nil || dst.Code != src.Code || dst.Msg != "update: EOF" || len(dst.Unwrap()) != 0 {
 			t.Fatalf("错误解码异常 stream=%v: %v, %v", stream, dst, err)
 		}
 	}
@@ -124,6 +146,39 @@ func TestLocalErrorCodes(t *testing.T) {
 	requireCode(t, err, ClientDecodeError)
 	if !errors.Is(err, ErrClient) {
 		t.Fatal(err)
+	}
+}
+
+func TestCallbackErrorContext(t *testing.T) {
+	addr, _ := startServer(t)
+	c := Dial(addr, ClientOptions().SetName("worker").SetCheckInterval(20*time.Millisecond))
+	defer c.Close()
+	const pattern = "/^order[0-9]+$/"
+	if err := c.On(pattern, func([]string, string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.On(pattern, func([]string, string) error {
+		return &Error{Code: 1001, Msg: "missing", TraceID: "trace-42"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForRegistration(t, c)
+	call := <-c.Builder().BuildEventName("order17").BuildArgs("private-value").
+		BuildSendOption(SendOptions().SetTimeout(time.Second).SetCoderType(coder.JSON)).EmitAsync().Done
+	detail := requireCode(t, call.Err, 1001)
+	for _, field := range []string{
+		"client:worker", "topic:" + pattern, "event:order17", "type:Req", "serverSeq:",
+		"listenerSID:", "publisherSID:", fmt.Sprintf("publisherSeq:%d,", call.Req.Seq),
+		"flag:0x1", "coder:JSON(1)", "args:1", fmt.Sprintf("bytes:%d,", len(call.Req.Data)),
+		"timeout:1s", "elapsed:", "stage:invoke", "callback:2", "TestCallbackErrorContext.",
+		"err_test.go:", "traceID:trace-42", "err:missing",
+	} {
+		if !strings.Contains(detail.Msg, field) {
+			t.Fatalf("缺少 %q: %s", field, detail.Msg)
+		}
+	}
+	if strings.Contains(detail.Msg, "private-value") {
+		t.Fatal("错误上下文泄漏了参数值")
 	}
 }
 
@@ -196,7 +251,10 @@ func TestResponseErrorCodes(t *testing.T) {
 	if !errors.Is(panicErr, ErrRemoteClient) {
 		t.Fatalf("监听端错误应能匹配 ErrRemoteClient: %v", panicErr)
 	}
-	requireCode(t, pub.Emit("decode", "abc"), RemoteDecodeError)
+	decode := requireCode(t, pub.Emit("decode", "abc"), RemoteDecodeError)
+	if !strings.Contains(decode.Msg, "stage:decode") || !strings.Contains(decode.Msg, "event:decode") {
+		t.Fatalf("解码错误缺少回调上下文: %v", decode)
+	}
 	requireCode(t, pub.Emit("timeout"), ServerDeadlineExceeded)
 	for _, name := range []eventname.T{"large", "aggregate"} {
 		select {

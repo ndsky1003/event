@@ -280,18 +280,24 @@ QPS = 在途并发数 / 单条往返延迟
 
 ## 监听回调约定
 
-`On` 注册的回调若不满足以下条件会直接 `panic`（这是设计行为）：
+`On` 会检查回调签名，签名无效时返回错误。
 
-- 必须是一个 func。
+- 必须是非 nil 的固定参数函数。
 - 必须有且仅有一个 `error` 返回值。
 - 普通 topic：入参类型与 `Emit` 传参一一对应。
 - 正则 topic：第一个入参必须是 `[]string`，其后参数与 `Emit` 传参对应。
 
 回调参数个数可与 `Emit` 传参个数不同：多了补零值，少了被忽略。类型不匹配会导致 msgpack 解码报错。
 
+同一条消息的匹配回调顺序执行。单个回调返回错误或发生 panic 时，后续回调仍会执行。框架将 panic 记为 `RemoteHandlerPanic`。调用 `runtime.Goexit()` 会结束本次回调序列，记为 `RemoteInternal`。
+
+当 `Msg.TimeOut > 0` 时，监听端从开始处理消息起计时，所有回调共享一个截止时间。预算耗尽后记录 `RemoteTimeout`，跳过尚未启动的回调。已启动的业务代码可能继续运行。发布端或服务端可能先超时。未指定正超时时（包括 `Send`），监听端不额外启动回调 goroutine，阻塞的回调会延后后续回调。
+
 ## 错误处理
 
-发布和订阅失败时，用 `errors.As` 获取 `*event.Error`，用 `errors.Is` 判断本地错误链中的哨兵错误。业务方从 1001 起定义自己的错误码。
+调用成功时 `err == nil`。失败时用 `errors.As` 获取 `*event.Error`，用 `errors.Is` 判断本地错误链中的哨兵错误。错误码 0 表示未设置，回调返回的零码错误按 `BusinessStandardError` 回传。业务方从 1001 起定义自己的错误码。
+
+`detail.WithCause(errs...)` 返回替换了本地错误链的副本，忽略 nil。直接调用 `detail.Unwrap()` 可读取各分支。标准库的 `errors.Unwrap(detail)` 只支持单错误接口，对 `*event.Error` 始终返回 nil。
 
 `Error()` 只返回消息。需要同时显示状态码时，调用 `Detail()`。例如，`fmt.Errorf("outer: %w", event.Err(1001, "missing"))` 经回调返回后，关闭来源包装时，发布端读取的消息为 `outer: missing`，完整描述为 `code=1001 msg=outer: missing`。直接把 `*event.Error` 作为属性传给 `slog` 也会记录完整描述。
 
@@ -313,6 +319,7 @@ if errors.Is(err, event.ErrClientNoConnect) {
 - 单个回调返回 `errors.Join` 时，只有一个分支就保留该错误的码和附加信息。多个分支全部为普通错误时使用 `BusinessStandardError`，含自定义错误时使用 `RemoteAggregateError`，并在文本中列出各自的业务码。外层用 `event.Errf` 显式指定的错误码优先。
 - 多个回调或监听者返回普通错误时，监听端和服务端分别合并为 `RemoteStandardError` 和 `ServerStandardError`。若包含自定义错误，则分别使用 `RemoteAggregateError` 和 `ServerAggregateError`。合并后仅保留各项错误文本。响应超过帧上限时返回 `ServerResponseTooLarge`。
 - 发布者可用 `ClientOptions().SetIsWrapError(false)` 关闭来源包装，或用 `SendOptions().SetIsWrapError(false)` 覆盖单次发送。关闭包装仍保留状态码。默认包装时可用 `errors.Is(err, event.ErrServer)` 判断服务端回传的错误。
+- 开启包装后，回调错误附带两端连接 ID、发布和转发序号、订阅与事件名、请求类型、标志、参数编码及大小、超时与监听端累计耗时、出错阶段、回调序号、函数名和源码位置。有 `TraceID` 时也会记录。源码位置指向函数定义，回调序号从 1 开始按订阅分别计数。框架不会主动拼入参数值。
 - 注册确认和事件响应的 `T` 为 `msgtype.Res`，序号对应原请求。成功时 `BodyCount=0`、`Data=nil`。失败时 `BodyCount=1`，`Data` 是完整的 Msgp 编码的 `msg.Error`，与请求参数的编码方式无关。
 - 收到 `Call.Done` 后可读取 `Call.Res` 和 `Call.Err`。本地校验失败、超时或断线等未收到响应的情况，`Call.Res` 为 nil。
 
