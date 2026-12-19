@@ -29,7 +29,7 @@
 
 - [x] **统一消息结构**。请求和响应共用 `msg.Msg`，由 `T` 区分。响应失败时从 `Msg.Data` 解码完整的 `msg.Error`，状态码取自 `Error.Code`。 [消息定义](msg/msg.go#L31) · [协议编解码](protocol.go) · [端到端测试](err_test.go#L121)
 - [x] **聚合错误超限导致发布者持续等待**。两个监听者各返回 36 KiB 错误时，服务端改发短响应，发布者收到 `ServerResponseTooLarge`。 [响应编码](protocol.go)
-- [x] **单个监听者返回超长错误时只收到超时**。监听端发送前也检查编码后的响应大小。64 KiB 错误文本会触发同一短响应。 [回归测试](err_test.go#L121)
+- [x] **单个监听者返回超长错误时只收到超时**。监听端发送前也检查编码后的响应大小。64 KiB 错误文本会触发 `RemoteClientResponseTooLarge` 短响应。 [回归测试](err_test.go#L121)
 - [x] **关闭错误包装后，空字符串错误被当成成功**。响应体数量与错误文本独立，`errors.New("")` 会返回非空的 `BusinessStandardError` 错误。 [回归测试](err_test.go#L121)
 
 - [x] **参数编码期间重连，发送可能误报 `ErrClientNoConnect`**。业务请求完成参数编码后再选择会话，注册重试仍绑定原会话。回归测试在编码期间切换连接，验证请求只发送一次并由新会话结算。 [选择会话](client.go#L345) · [登记检查](session.go#L148) · [回归测试](integration_test.go#L1004)

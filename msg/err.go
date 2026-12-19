@@ -41,19 +41,20 @@ const (
 	ServerDeadlineExceeded                  // 服务端等待监听者响应超时
 	ServerServiceNotFound                   // 指定的目标连接不存在
 	ServerDispatchFailed                    // 向目标监听者投递失败
-	ServerResponseTooLarge                  // 监听者或服务端的响应超过帧大小上限
+	ServerResponseTooLarge                  // 服务端响应超过帧大小上限
 	ServerAggregateError                    // 多个监听端失败，包含自定义错误
 )
 
-// 600–699：远端监听者执行回调时发生的框架错误。
+// 600–699：远端客户端接收事件、执行回调或返回响应时发生的框架错误。
 const (
-	RemoteStandardError  T = 600 + iota // 监听端框架的普通 Go 错误，保留原文
-	RemoteInternal                      // 监听端内部错误
-	RemoteDecodeError                   // 事件参数解码失败
-	RemoteHandlerPanic                  // 回调发生 panic
-	RemoteDisconnected                  // 监听端在响应前断开连接
-	RemoteAggregateError                // 同一监听端多个回调失败，包含自定义错误
-	RemoteTimeout                       // 监听端等待回调超时
+	RemoteClientStandardError    T = 600 + iota // 监听端框架的普通 Go 错误，保留原文
+	RemoteClientInternal                        // 监听端内部错误
+	RemoteClientDecodeError                     // 事件参数解码失败
+	RemoteClientHandlerPanic                    // 回调发生 panic
+	RemoteClientDisconnected                    // 监听端在响应前断开连接
+	RemoteClientAggregateError                  // 同一监听端多个回调失败，包含自定义错误
+	RemoteClientTimeout                         // 监听端等待回调超时
+	RemoteClientResponseTooLarge                // 监听端响应超过帧大小上限
 )
 
 // BusinessStandardError 表示业务回调返回的普通 Go 错误。自定义业务码从 1001 起。
@@ -71,7 +72,7 @@ type Error struct {
 // IsStandard 表示原始错误是普通 Go 错误。
 func (e *Error) IsStandard() bool {
 	switch e.Code {
-	case ClientStandardError, ServerStandardError, RemoteStandardError, BusinessStandardError:
+	case ClientStandardError, ServerStandardError, RemoteClientStandardError, BusinessStandardError:
 		return true
 	}
 	return false

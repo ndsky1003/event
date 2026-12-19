@@ -36,21 +36,29 @@ func decodeFrame(body []byte) (*msg.Msg, error) {
 	return m, nil
 }
 
-// encodeFrame 保留响应的原序号，超长错误退回可发送的短错误。
-func encodeFrame(m *msg.Msg) ([]byte, error) {
+// encodeFrame 拒绝超长请求。超长响应保留原序号，改发短错误以结算请求。
+func encodeFrame(m *msg.Msg, tooLarge, fallback T) ([]byte, error) {
 	body, err := coder.Encode(coder.Msgp, nil, m)
-	if err != nil || len(body) <= maxFrameSize || m.T != msgtype.Res {
-		return body, err
+	if err != nil {
+		return nil, err
 	}
+	if len(body) <= maxFrameSize {
+		return body, nil
+	}
+	if m.T != msgtype.Res {
+		return nil, fmt.Errorf("frame size %d exceeds maximum %d", len(body), maxFrameSize)
+	}
+
 	short := &msg.Msg{T: msgtype.Res, Seq: m.Seq}
-	setResponseError(short, Err(ServerResponseTooLarge, "response exceeds frame size limit"))
+	setResponseError(short, Err(tooLarge, "response exceeds frame size limit"), fallback)
 	return coder.Encode(coder.Msgp, nil, short)
 }
 
-func setResponseError(res *msg.Msg, detail *Error) {
+// setResponseError 编码错误详情，编码失败时使用当前响应方的内部错误码。
+func setResponseError(res *msg.Msg, detail *Error, fallback T) {
 	data, err := detail.MarshalMsg(nil)
 	if err != nil {
-		data, _ = Err(ServerInternal, "encode response error").MarshalMsg(nil)
+		data, _ = Err(fallback, "encode response error").MarshalMsg(nil)
 	}
 	res.BodyCount = 1
 	res.Data = data

@@ -11,7 +11,7 @@ import (
 
 func TestRequestResponseFrames(t *testing.T) {
 	req := &msg.Msg{T: msgtype.Req, TimeOut: 12345678901, Seq: 7, EventName: "topic", Coder: coder.Raw}
-	body, err := encodeFrame(req)
+	body, err := encodeFrame(req, ServerResponseTooLarge, ServerInternal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +23,7 @@ func TestRequestResponseFrames(t *testing.T) {
 	if err != nil || got == nil || got.TimeOut != req.TimeOut || got.T != req.T || got.Seq != req.Seq || got.EventName != req.EventName {
 		t.Fatalf("请求解码异常: %v", err)
 	}
-	body, err = encodeFrame(&msg.Msg{T: msgtype.Res, Seq: req.Seq})
+	body, err = encodeFrame(&msg.Msg{T: msgtype.Res, Seq: req.Seq}, ServerResponseTooLarge, ServerInternal)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,6 +40,40 @@ func TestRequestResponseFrames(t *testing.T) {
 	res, err := decodeFrame(body)
 	if err != nil || res == nil || res.T != msgtype.Res || res.Seq != req.Seq || res.BodyCount != 0 || res.Data != nil || responseError(res) != nil {
 		t.Fatalf("成功响应解码异常: %+v %v", res, err)
+	}
+}
+
+func TestEncodeFrameSizeLimit(t *testing.T) {
+	for _, typ := range []msgtype.T{msgtype.On, msgtype.Req, msgtype.ReqRandOne, msgtype.ReqFastest, msgtype.Send, msgtype.Res} {
+		t.Run(typ.String(), func(t *testing.T) {
+			m := &msg.Msg{T: typ, Seq: 42, Data: make([]byte, maxFrameSize-256, maxFrameSize)}
+			// 用同一长度前缀测出消息头开销，将编码后的大小补齐到上限。
+			body, err := m.MarshalMsg(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Data = m.Data[:len(m.Data)+maxFrameSize-len(body)]
+			body, err = encodeFrame(m, RemoteClientResponseTooLarge, RemoteClientInternal)
+			if err != nil || len(body) != maxFrameSize {
+				t.Fatalf("上限内的帧应原样发送: size=%d err=%v", len(body), err)
+			}
+			m.Data = append(m.Data, 0)
+			body, err = encodeFrame(m, RemoteClientResponseTooLarge, RemoteClientInternal)
+			if typ != msgtype.Res {
+				if err == nil || body != nil {
+					t.Fatalf("应拒绝超长请求: size=%d err=%v", len(body), err)
+				}
+				return
+			}
+			if err != nil || len(body) > maxFrameSize {
+				t.Fatalf("超长响应降级失败: size=%d err=%v", len(body), err)
+			}
+			res, err := decodeFrame(body)
+			if err != nil || res.T != msgtype.Res || res.Seq != 42 {
+				t.Fatalf("降级响应异常: %v %v", res, err)
+			}
+			requireCode(t, responseError(res), RemoteClientResponseTooLarge)
+		})
 	}
 }
 
@@ -81,11 +115,11 @@ func TestMissingResponseFields(t *testing.T) {
 func TestZeroErrorCode(t *testing.T) {
 	raw := Err(0, "missing code")
 	var res msg.Msg
-	setResponseError(&res, callbackError(raw))
+	setResponseError(&res, ToError(raw), ServerInternal)
 	if got := responseError(&res); got == nil || got.Code != BusinessStandardError || got.Msg != raw.Msg {
 		t.Fatalf("零码回调错误应按普通业务错误回传，得到 %v", got)
 	}
-	setResponseError(&res, raw)
+	setResponseError(&res, raw, ServerInternal)
 	if got := responseError(&res); got == nil || got.Code != ClientDecodeError {
 		t.Fatalf("应拒绝网络响应中的零码错误，得到 %v", got)
 	}

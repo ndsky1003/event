@@ -36,7 +36,7 @@ func TestBusinessErrorRoundTrip(t *testing.T) {
 }
 
 func TestErrorText(t *testing.T) {
-	for _, code := range []T{ClientStandardError, ServerStandardError, RemoteStandardError, BusinessStandardError} {
+	for _, code := range []T{ClientStandardError, ServerStandardError, RemoteClientStandardError, BusinessStandardError} {
 		if got := Err(code, "原始错误").Error(); got != "原始错误" {
 			t.Fatalf("错误码 %d 未保留原文: %q", code, got)
 		}
@@ -239,7 +239,7 @@ func TestResponseErrorCodes(t *testing.T) {
 		t.Fatalf("包装后的错误描述异常: %q", detail.Detail())
 	}
 	joined := pub.Builder().BuildEventName("joined").BuildSendOption(SendOptions().SetIsWrapError(false)).Emit()
-	if got := requireCode(t, joined, RemoteAggregateError); got.Msg != "outer: code=1001 msg=first\ncode=1002 msg=second" {
+	if got := requireCode(t, joined, RemoteClientAggregateError); got.Msg != "outer: code=1001 msg=first\ncode=1002 msg=second" {
 		t.Fatalf("聚合响应异常: %q", got.Msg)
 	}
 	empty := pub.Builder().BuildEventName("empty").BuildSendOption(SendOptions().SetIsWrapError(false)).Emit()
@@ -247,26 +247,29 @@ func TestResponseErrorCodes(t *testing.T) {
 		t.Fatal(empty)
 	}
 	panicErr := pub.Emit("panic")
-	requireCode(t, panicErr, RemoteHandlerPanic)
+	requireCode(t, panicErr, RemoteClientHandlerPanic)
 	if !errors.Is(panicErr, ErrRemoteClient) {
 		t.Fatalf("监听端错误应能匹配 ErrRemoteClient: %v", panicErr)
 	}
-	decode := requireCode(t, pub.Emit("decode", "abc"), RemoteDecodeError)
+	decode := requireCode(t, pub.Emit("decode", "abc"), RemoteClientDecodeError)
 	if !strings.Contains(decode.Msg, "stage:decode") || !strings.Contains(decode.Msg, "event:decode") {
 		t.Fatalf("解码错误缺少回调上下文: %v", decode)
 	}
 	requireCode(t, pub.Emit("timeout"), ServerDeadlineExceeded)
-	for _, name := range []eventname.T{"large", "aggregate"} {
+	for name, want := range map[eventname.T]T{"large": RemoteClientResponseTooLarge, "aggregate": ServerResponseTooLarge} {
 		select {
 		case call := <-pub.EmitAsync(name).Done:
-			requireCode(t, call.Err, ServerResponseTooLarge)
+			requireCode(t, call.Err, want)
+			if errors.Is(call.Err, ErrRemoteClient) != (want == RemoteClientResponseTooLarge) {
+				t.Fatalf("超长响应的错误来源异常: %s, %v", name, call.Err)
+			}
 		case <-time.After(2 * time.Second):
 			t.Fatalf("超长响应未结算: %s", name)
 		}
 	}
 }
 
-func TestCallbackJoinedErrors(t *testing.T) {
+func TestToErrorJoinedErrors(t *testing.T) {
 	first := Err(1001, "first")
 	first.TraceID, first.Data = "trace", []byte("data")
 	second := Err(1002, "second")
@@ -277,35 +280,45 @@ func TestCallbackJoinedErrors(t *testing.T) {
 		code T
 		text string
 	}{
-		{joined, RemoteAggregateError, details},
-		{fmt.Errorf("both: %w / %w", first, second), RemoteAggregateError, "both: first / second\n" + details},
-		{fmt.Errorf("outer: %w!", joined), RemoteAggregateError, "outer: " + details + "!"},
-		{errors.Join(errors.New("plain"), second), RemoteAggregateError, "plain\ncode=1002 msg=second"},
+		{joined, RemoteClientAggregateError, details},
+		{fmt.Errorf("both: %w / %w", first, second), RemoteClientAggregateError, "both: first / second\n" + details},
+		{fmt.Errorf("outer: %w!", joined), RemoteClientAggregateError, "outer: " + details + "!"},
+		{errors.Join(errors.New("plain"), second), RemoteClientAggregateError, "plain\ncode=1002 msg=second"},
 		{errors.Join(errors.New("a"), errors.New("b")), BusinessStandardError, "a\nb"},
 		{Errf(1003, "explicit: %w", joined), 1003, "explicit: first\nsecond"},
 	} {
-		got := callbackError(tc.err)
+		got := ToError(tc.err)
 		if got.Code != tc.code || got.Msg != tc.text || got.Data != nil || got.TraceID != "" {
 			t.Fatalf("输入 %q，期望 %d %q，实际 %+v", tc.err, tc.code, tc.text, *got)
 		}
 	}
-	single := callbackError(fmt.Errorf("outer: %w", errors.Join(first)))
+	single := ToError(fmt.Errorf("outer: %w", errors.Join(first)))
 	if single.Code != first.Code || single.Msg != "outer: first" || single.TraceID != first.TraceID ||
 		!bytes.Equal(single.Data, first.Data) || first.Msg != "first" {
 		t.Fatalf("单个业务错误的上下文异常: %+v", *single)
 	}
 }
 
+func TestToErrorNil(t *testing.T) {
+	if ToError(nil) != nil {
+		t.Fatal("nil 应保持为 nil")
+	}
+	var typedNil *Error
+	if got := ToError(typedNil); got == nil || got.Code != RemoteClientInternal {
+		t.Fatalf("类型化 nil 指针应返回 RemoteClientInternal，得到 %v", got)
+	}
+}
+
 func TestStandardErrorClassification(t *testing.T) {
-	plain := callbackError(errors.New("plain"))
+	plain := ToError(errors.New("plain"))
 	if plain.Code != BusinessStandardError || !plain.IsStandard() || plain.Error() != "plain" {
 		t.Fatalf("普通业务错误分类异常: %v", plain)
 	}
-	custom := callbackError(fmt.Errorf("outer: %w", Err(BusinessStandardError+1, "custom")))
+	custom := ToError(fmt.Errorf("outer: %w", Err(BusinessStandardError+1, "custom")))
 	if custom.Code != BusinessStandardError+1 || custom.IsStandard() {
 		t.Fatalf("包装后的业务错误丢失状态码: %v", custom)
 	}
-	for _, pair := range [][2]T{{RemoteStandardError, RemoteAggregateError}, {ServerStandardError, ServerAggregateError}} {
+	for _, pair := range [][2]T{{RemoteClientStandardError, RemoteClientAggregateError}, {ServerStandardError, ServerAggregateError}} {
 		standard, aggregate := pair[0], pair[1]
 		if got := aggregateErrors([]*Error{plain, plain}, standard, aggregate); got.Code != standard || got.Error() != "plain\nplain" {
 			t.Fatalf("普通错误聚合异常: %v", got)

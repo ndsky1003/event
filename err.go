@@ -15,7 +15,7 @@ var (
 	ErrClientConnReset = Err(ClientConnReset, "client connection reset") // 会话已失效或被替换，包括 SetConn 清理旧会话的未完成请求。
 	ErrClient          = Err(ClientInternal, "ErrClient")
 	ErrServer          = Err(ServerInternal, "ErrServer")
-	ErrRemoteClient    = Err(RemoteInternal, "ErrRemoteClient")
+	ErrRemoteClient    = Err(RemoteClientInternal, "ErrRemoteClient")
 )
 
 var sliceType = reflect.TypeFor[[]string]()
@@ -47,13 +47,14 @@ const (
 	ServerResponseTooLarge   = msg.ServerResponseTooLarge
 	ServerAggregateError     = msg.ServerAggregateError
 
-	RemoteStandardError  = msg.RemoteStandardError
-	RemoteInternal       = msg.RemoteInternal
-	RemoteDecodeError    = msg.RemoteDecodeError
-	RemoteHandlerPanic   = msg.RemoteHandlerPanic
-	RemoteDisconnected   = msg.RemoteDisconnected
-	RemoteAggregateError = msg.RemoteAggregateError
-	RemoteTimeout        = msg.RemoteTimeout
+	RemoteClientStandardError    = msg.RemoteClientStandardError
+	RemoteClientInternal         = msg.RemoteClientInternal
+	RemoteClientDecodeError      = msg.RemoteClientDecodeError
+	RemoteClientHandlerPanic     = msg.RemoteClientHandlerPanic
+	RemoteClientDisconnected     = msg.RemoteClientDisconnected
+	RemoteClientAggregateError   = msg.RemoteClientAggregateError
+	RemoteClientTimeout          = msg.RemoteClientTimeout
+	RemoteClientResponseTooLarge = msg.RemoteClientResponseTooLarge
 
 	BusinessStandardError = msg.BusinessStandardError
 )
@@ -95,11 +96,18 @@ func serverFailure(code T, text string, cause error) *Error {
 	return failure(code, text, ErrServer, cause)
 }
 
-// callbackError 优先保留显式业务码，遇到多条分支时再聚合。
-func callbackError(err error) *Error {
-	for current := err; current != nil; current = errors.Unwrap(current) {
+// ToError 按业务回调的错误规则将 err 转为 *Error。传入 nil 时返回 nil。
+// 普通错误和零码错误使用 BusinessStandardError，类型化 nil 指针使用 RemoteClientInternal。
+// 显式错误码优先，多个独立错误分支按回调规则聚合。
+func ToError(err error) *Error {
+	if err == nil {
+		return nil
+	}
+	for current := err; current != nil; {
 		if v := reflect.ValueOf(current); v.Kind() == reflect.Pointer && v.IsNil() {
-			return Errf(RemoteInternal, "回调返回了类型化 nil 错误: %T", current)
+			// 例如回调将 (*Error)(nil) 作为 error 返回，接口保留了 *Error 类型，
+			// 因此 err != nil，但读取底层指针的 Code 字段会 panic。
+			return Errf(RemoteClientInternal, "回调返回了类型化 nil 错误: %T", current)
 		}
 		switch e := current.(type) {
 		case *Error:
@@ -110,24 +118,28 @@ func callbackError(err error) *Error {
 			result.Msg = err.Error()
 			return &result
 		case interface{ Unwrap() []error }:
-			return joinedCallbackError(err, e.Unwrap())
+			return convertJoinedError(err, e.Unwrap())
+		case interface{ Unwrap() error }:
+			current = e.Unwrap()
+		default:
+			return Err(BusinessStandardError, err.Error())
 		}
 	}
 	return Err(BusinessStandardError, err.Error())
 }
 
-func joinedCallbackError(err error, children []error) *Error {
+func convertJoinedError(err error, children []error) *Error {
 	parts := make([]*Error, 0, len(children))
 	for _, child := range children {
 		if child != nil {
-			parts = append(parts, callbackError(child))
+			parts = append(parts, ToError(child))
 		}
 	}
 	if len(parts) == 0 {
 		return Err(BusinessStandardError, err.Error())
 	}
 
-	result := aggregateErrors(parts, BusinessStandardError, RemoteAggregateError)
+	result := aggregateErrors(parts, BusinessStandardError, RemoteClientAggregateError)
 	text, joined := err.Error(), errors.Join(children...).Error()
 	// 保留外层包装。多个 %w 改变了排版时，将业务明细另起一行。
 	if result.Msg == joined {

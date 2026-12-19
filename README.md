@@ -192,7 +192,7 @@ err = client.Send("config.reload", version)
 | `EmitSomeOne` | `ReqRandOne` | 随机一个 | 被选中的那个回包 |
 | `EmitFastest` | `ReqFastest` | 广播全部 | 最快的那个回包 |
 
-`Send` 返回 nil 仅表示已入队，队列满时会等待空位。无监听者、远端投递失败和回调错误都不会反馈给发送方。通知不登记 pending，响应超时和错误包装选项不生效。使用前请确保服务端和监听端均支持 `msgtype.Send`。
+`Send` 返回 nil 仅表示已入队，队列满时会等待空位。无监听者、远端投递失败和回调错误都不会反馈给发送方。通知不登记 pending，也不启动响应超时计时。监听端将同一条通知的解码和回调错误汇总为一条错误日志。`SetIsWrapError` 控制日志中的回调上下文。使用前请确保服务端和监听端均支持 `msgtype.Send`。
 
 ### Builder 链式发送
 
@@ -289,11 +289,13 @@ QPS = 在途并发数 / 单条往返延迟
 
 回调参数个数可与 `Emit` 传参个数不同：多了补零值，少了被忽略。类型不匹配会导致 msgpack 解码报错。
 
-同一条消息的匹配回调顺序执行。单个回调返回错误或发生 panic 时，后续回调仍会执行。框架将 panic 记为 `RemoteHandlerPanic`。调用 `runtime.Goexit()` 会结束本次回调序列，记为 `RemoteInternal`。
+同一条消息的匹配回调顺序执行。单个回调返回错误或发生 panic 时，后续回调仍会执行。框架将 panic 记为 `RemoteClientHandlerPanic`。调用 `runtime.Goexit()` 会结束本次回调序列，记为 `RemoteClientInternal`。
 
-当 `Msg.TimeOut > 0` 时，监听端从开始处理消息起计时，所有回调共享一个截止时间。预算耗尽后记录 `RemoteTimeout`，跳过尚未启动的回调。已启动的业务代码可能继续运行。发布端或服务端可能先超时。未指定正超时时（包括 `Send`），监听端不额外启动回调 goroutine，阻塞的回调会延后后续回调。
+当 `Msg.TimeOut > 0` 时，监听端从开始处理消息起计时，所有回调共享一个截止时间。预算耗尽后记录 `RemoteClientTimeout`，跳过尚未启动的回调。已启动的业务代码可能继续运行。发布端或服务端可能先超时。未指定正超时时（包括 `Send`），监听端不额外启动回调 goroutine，阻塞的回调会延后后续回调。
 
 ## 错误处理
+
+`event.ToError(err)` 按回调规则将 Go 错误转为 `*event.Error`。传入 nil 返回 nil，普通错误使用 `BusinessStandardError`，类型化 nil 指针使用 `RemoteClientInternal`。单个自定义错误保留原码和包装上下文，多个独立错误按下文规则聚合。
 
 调用成功时 `err == nil`。失败时用 `errors.As` 获取 `*event.Error`，用 `errors.Is` 判断本地错误链中的哨兵错误。错误码 0 表示未设置，回调返回的零码错误按 `BusinessStandardError` 回传。业务方从 1001 起定义自己的错误码。
 
@@ -316,8 +318,8 @@ if errors.Is(err, event.ErrClientNoConnect) {
 ```
 
 - 单个回调失败时，发布端能读取错误码、消息、附加数据和追踪 ID。业务回调返回的普通 Go 错误使用 `BusinessStandardError`（1000），经 `%w` 包装的自定义错误仍保留原码。本地错误链不会跨网络传递。
-- 单个回调返回 `errors.Join` 时，只有一个分支就保留该错误的码和附加信息。多个分支全部为普通错误时使用 `BusinessStandardError`，含自定义错误时使用 `RemoteAggregateError`，并在文本中列出各自的业务码。外层用 `event.Errf` 显式指定的错误码优先。
-- 多个回调或监听者返回普通错误时，监听端和服务端分别合并为 `RemoteStandardError` 和 `ServerStandardError`。若包含自定义错误，则分别使用 `RemoteAggregateError` 和 `ServerAggregateError`。合并后仅保留各项错误文本。响应超过帧上限时返回 `ServerResponseTooLarge`。
+- 单个回调返回 `errors.Join` 时，只有一个分支就保留该错误的码和附加信息。多个分支全部为普通错误时使用 `BusinessStandardError`，含自定义错误时使用 `RemoteClientAggregateError`，并在文本中列出各自的业务码。外层用 `event.Errf` 显式指定的错误码优先。
+- 多个回调或监听者返回普通错误时，监听端和服务端分别合并为 `RemoteClientStandardError` 和 `ServerStandardError`。若包含自定义错误，则分别使用 `RemoteClientAggregateError` 和 `ServerAggregateError`。合并后仅保留各项错误文本。监听端响应超过帧上限时返回 `RemoteClientResponseTooLarge`，服务端聚合后超限时返回 `ServerResponseTooLarge`。
 - 发布者可用 `ClientOptions().SetIsWrapError(false)` 关闭来源包装，或用 `SendOptions().SetIsWrapError(false)` 覆盖单次发送。关闭包装仍保留状态码。默认包装时可用 `errors.Is(err, event.ErrServer)` 判断服务端回传的错误。
 - 开启包装后，回调错误附带两端连接 ID、发布和转发序号、订阅与事件名、请求类型、标志、参数编码及大小、超时与监听端累计耗时、出错阶段、回调序号、函数名和源码位置。有 `TraceID` 时也会记录。源码位置指向函数定义，回调序号从 1 开始按订阅分别计数。框架不会主动拼入参数值。
 - 注册确认和事件响应的 `T` 为 `msgtype.Res`，序号对应原请求。成功时 `BodyCount=0`、`Data=nil`。失败时 `BodyCount=1`，`Data` 是完整的 Msgp 编码的 `msg.Error`，与请求参数的编码方式无关。

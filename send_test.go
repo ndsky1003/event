@@ -3,11 +3,16 @@ package event
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
+	"os"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ndsky1003/event/v2/coder"
+	"github.com/ndsky1003/event/v2/flags"
 	"github.com/ndsky1003/event/v2/msgtype"
 )
 
@@ -98,9 +103,7 @@ func TestSendLocalResult(t *testing.T) {
 	c.SetConn(conn)
 	b := c.Builder().BuildReqRandOne().BuildEventName("event").BuildSendOption(SendOptions().SetCoderType(coder.Raw))
 	requireCode(t, b.BuildArgs("wrong").Send(), ClientEncodeError)
-	if err := b.BuildArgs(make([]byte, maxFrameSize)).Send(); err == nil {
-		t.Fatal("超长通知应返回本地错误")
-	}
+	requireCode(t, b.BuildArgs(make([]byte, maxFrameSize)).Send(), ClientEncodeError)
 	if err := b.BuildArgs([]byte("ok")).Send(); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +115,7 @@ func TestSendLocalResult(t *testing.T) {
 	case f := <-conn.sendChan:
 		defer f.Release()
 		m, err := decodeFrame(f.body)
-		if err != nil || m.T != msgtype.Send || m.TimeOut != 0 || m.Seq != 0 || m.Coder != coder.Raw || m.Flag != 0 {
+		if err != nil || m.T != msgtype.Send || m.TimeOut != 0 || m.Seq != 0 || m.Coder != coder.Raw || !m.Flag.Has(flags.WrapError) {
 			t.Fatalf("通知帧异常: %v %v", m, err)
 		}
 		listener := &Client{}
@@ -128,4 +131,58 @@ func TestSendLocalResult(t *testing.T) {
 	}
 	c.Close()
 	requireCode(t, c.Send("event"), ClientClosed)
+}
+
+func TestSendCallbackLogs(t *testing.T) {
+	for _, wrap := range []bool{true, false} {
+		t.Run(map[bool]string{true: "wrapped", false: "plain"}[wrap], func(t *testing.T) {
+			file, err := os.CreateTemp(t.TempDir(), "callback")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(file, nil)))
+			defer slog.SetDefault(prev)
+			c := &Client{opt: ClientOptions().SetName("listener").SetCoderType(coder.JSON)}
+			for _, fn := range []any{
+				func(int) error { return nil },
+				func(string) error { return errors.New("business failure") },
+				func(string) error { panic("panic failure") },
+				func(string) error { runtime.Goexit(); return nil },
+			} {
+				if err := c.On("notify", fn); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m, err := c.buildReq(msgtype.Send, "notify", *SendOptions().SetIsWrapError(wrap), "text")
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.func_call(nil, &m)
+			}()
+			<-done
+			data, err := os.ReadFile(file.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			log := string(data)
+			if strings.Count(log, "send callback failed") != 1 || strings.Count(log, "panic failure") != 1 || strings.Contains(log, "write res") {
+				t.Fatalf("通知应只记录一次错误且不回包: %s", log)
+			}
+			for _, part := range []string{"decode func", "business failure", "回调异常退出", "event=notify"} {
+				if !strings.Contains(log, part) {
+					t.Fatalf("日志缺少 %q: %s", part, log)
+				}
+			}
+			for _, part := range []string{"stage:decode", "stage:invoke", "client:listener"} {
+				if strings.Contains(log, part) != wrap {
+					t.Fatalf("错误包装设置未生效: %s", log)
+				}
+			}
+		})
+	}
 }

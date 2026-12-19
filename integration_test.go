@@ -795,7 +795,7 @@ func TestListenerDeathReleasesPending(t *testing.T) {
 		if c.Err == nil {
 			t.Fatal("监听者断线后应该回一个错误，结果 err=nil")
 		}
-		requireCode(t, c.Err, RemoteDisconnected)
+		requireCode(t, c.Err, RemoteClientDisconnected)
 		if !strings.Contains(c.Err.Error(), "connection lost") {
 			t.Logf("错误内容: %v", c.Err)
 		}
@@ -832,7 +832,7 @@ func TestCallbackTypedNil(t *testing.T) {
 	waitForRegistration(t, c)
 	select {
 	case call := <-c.EmitAsync(name).Done:
-		requireCode(t, call.Err, RemoteInternal)
+		requireCode(t, call.Err, RemoteClientInternal)
 		if !ranNext.Load() {
 			t.Fatal("类型化 nil 中断了后续回调")
 		}
@@ -863,8 +863,8 @@ func TestCallbackGoexit(t *testing.T) {
 	select {
 	case call := <-c.EmitAsync(name).Done:
 		var detail *Error
-		if !errors.As(call.Err, &detail) || detail.Code != RemoteInternal {
-			t.Fatalf("期望 RemoteInternal，实际为 %v", call.Err)
+		if !errors.As(call.Err, &detail) || detail.Code != RemoteClientInternal {
+			t.Fatalf("期望 RemoteClientInternal，实际为 %v", call.Err)
 		}
 		if call.Res == nil || call.Res.BodyCount != 1 {
 			t.Fatalf("期望收到错误响应，实际为 %+v", call.Res)
@@ -995,7 +995,7 @@ func TestClientCallTimeout(t *testing.T) {
 			}
 		} else {
 			var detail *Error
-			if !errors.As(timed.Err, &detail) || (detail.Code != ServerDeadlineExceeded && detail.Code != RemoteTimeout) {
+			if !errors.As(timed.Err, &detail) || (detail.Code != ServerDeadlineExceeded && detail.Code != RemoteClientTimeout) {
 				t.Fatalf("期望服务端或监听端超时，得到 %v", timed.Err)
 			}
 		}
@@ -1248,7 +1248,7 @@ func TestRegistrationRetryUsesFreshCall(t *testing.T) {
 	first := next()
 	seq := first.Req.Seq
 	retry := &msg.Msg{T: msgtype.Res, Seq: seq}
-	setResponseError(retry, Err(ServerInternal, "retry"))
+	setResponseError(retry, Err(ServerInternal, "retry"), ServerInternal)
 	s.resolve(retry)
 	second := next()
 	if first == second || first.Done == second.Done || first.Req.Seq != seq || second.Req.Seq <= seq || second.Err != nil {

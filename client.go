@@ -7,9 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
-	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -261,7 +259,7 @@ func (this *Client) parse(ct coder.T, req_body_data []byte, req_args_count int, 
 		if i < req_args_count {
 			if rest, err = coder.Decode(ct, rest, argValue.Interface()); err != nil {
 				ft := m.function.Type()
-				err = Wrapf(RemoteDecodeError, err, "decode %v argument %d", ft, i)
+				err = Wrapf(RemoteClientDecodeError, err, "decode %v argument %d", ft, i)
 				return
 			}
 		}
@@ -270,122 +268,11 @@ func (this *Client) parse(ct coder.T, req_body_data []byte, req_args_count int, 
 	return
 }
 
-// callbackInfo 记录当前回调的位置。仅在需要包装错误时解析函数名和源码位置。
-type callbackInfo struct {
-	topic   eventname.T
-	method  *method
-	index   int
-	stage   string
-	started time.Time
-}
-
-func (info callbackInfo) wrap(c *Client, req *msg.Msg, detail *Error) *Error {
-	if !req.Flag.Has(flags.WrapError) {
-		return detail
-	}
-	name := ""
-	if c.opt != nil && c.opt.name != nil {
-		name = *c.opt.name
-	}
-	handler := "unknown"
-	if info.method != nil {
-		pc := info.method.function.Pointer()
-		if fn := runtime.FuncForPC(pc); fn != nil {
-			file, line := fn.FileLine(pc)
-			handler = fmt.Sprintf("%s(%s:%d)", fn.Name(), filepath.Base(file), line)
-		}
-	}
-	trace := ""
-	if detail.TraceID != "" {
-		trace = ",traceID:" + detail.TraceID
-	}
-	detail.Msg = fmt.Sprintf("[client:%s,topic:%s,event:%s,type:%s,serverSeq:%d,flag:%#x,"+
-		"coder:%s(%d),args:%d,bytes:%d,timeout:%s,elapsed:%s,"+
-		"stage:%s,callback:%d,handler:%s%s,err:%s]",
-		name, info.topic, req.EventName, req.T, req.Seq, req.Flag, req.Coder, req.Coder,
-		req.BodyCount, len(req.Data), time.Duration(req.TimeOut), time.Since(info.started),
-		info.stage, info.index, handler, trace, detail.Msg)
-	return detail
-}
-
-func (this *Client) func_call(conn *Conn, req *msg.Msg) {
-	et := req.EventName
-	// 同一条消息的所有回调共享一个截止时间。未指定超时时直接同步调用。
-	ctx := context.Background()
-	if req.TimeOut > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeOut))
-		defer cancel()
-	}
-	var errs []*Error
-	info := callbackInfo{stage: "match"}
-	if req.Flag.Has(flags.WrapError) {
-		info.started = time.Now()
-	}
-	// runtime.Goexit 会执行 defer，但 recover 返回 nil，需单独记录回调流程是否完成。
-	completed := false
-	defer func() {
-		r := recover()
-		if r != nil {
-			slog.Error("func_call panic", "event", et, "err", r)
-		}
-		if req.T == msgtype.Send {
-			return
-		}
-		res := &msg.Msg{T: msgtype.Res, Seq: req.Seq}
-		if r != nil {
-			setResponseError(res, info.wrap(this, req, Errf(RemoteHandlerPanic, "回调 panic:%v", r)))
-		} else if !completed {
-			setResponseError(res, info.wrap(this, req, Err(RemoteInternal, "回调异常退出")))
-		} else if len(errs) > 0 {
-			setResponseError(res, aggregateErrors(errs, RemoteStandardError, RemoteAggregateError))
-		}
-		if err := writeClientMessage(conn, res); err != nil {
-			slog.Error("func_call write res", "err", err)
-		}
-	}()
-	this.rwl.RLock()
-	var topics []topicEntry
-	for _, e := range this.topics {
-		if e.tp.Match(et) {
-			topics = append(topics, *e)
-		}
-	}
-	this.rwl.RUnlock()
-
-callbacks:
-	for _, e := range topics {
-		info.topic = e.tp.GetEventName()
-		for i, method := range e.methods {
-			info.method, info.index, info.stage = method, i+1, "decode"
-			args, err := this.parse(req.Coder, req.Data, int(req.BodyCount), method)
-			if err != nil {
-				if req.T != msgtype.Send {
-					errs = append(errs, info.wrap(this, req, callbackError(err)))
-				}
-				continue
-			}
-			if e.tp.IsReg {
-				args = append([]reflect.Value{reflect.ValueOf(e.tp.FindStringSubmatch(et))}, args...)
-			}
-			info.stage = "invoke"
-			err, stop := method.callUntil(ctx, et, args)
-			if err != nil && req.T != msgtype.Send {
-				errs = append(errs, info.wrap(this, req, callbackError(err)))
-			}
-			if stop {
-				break callbacks
-			}
-		}
-	}
-	completed = true
-}
-
 func writeClientMessage(c *Conn, m *msg.Msg) error {
 	if c == nil {
 		return connectionError(ErrClientNoConnect)
 	}
-	body, err := encodeFrame(m)
+	body, err := encodeFrame(m, RemoteClientResponseTooLarge, RemoteClientInternal)
 	if err != nil {
 		return clientFailure(ClientEncodeError, "encode message", err)
 	}
@@ -437,7 +324,7 @@ func (this *Client) emitAsync(t msgtype.T, en eventname.T, opt SendOption, args 
 func (this *Client) buildReq(t msgtype.T, en eventname.T, opt SendOption, args ...any) (msg.Msg, error) {
 	opt.mergeClientOption(this.opt)
 	req := msg.Msg{T: t, EventName: en, Coder: *opt.ct}
-	if t != msgtype.Send && (opt.is_wrap_err == nil || *opt.is_wrap_err) {
+	if opt.is_wrap_err == nil || *opt.is_wrap_err {
 		req.Flag.With(flags.WrapError)
 	}
 	if en == "" {

@@ -110,7 +110,7 @@ func (this *service) HandleMsg(conn *Conn, body []byte) error {
 // Write 编码后投递给 Conn 的发送队列。
 // 不再自己维护 sendChan：Conn 里已经有了，而且会攒批 writev。
 func (this *service) Write(m *msg.Msg) error {
-	body, err := encodeFrame(m)
+	body, err := encodeFrame(m, ServerResponseTooLarge, ServerInternal)
 	if err != nil {
 		return serverFailure(ServerInternal, "encode msg", err)
 	}

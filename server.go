@@ -379,13 +379,13 @@ func (this *server) closeLocked(sid uint32, isCloseSon bool) (writes []pendingWr
 	// 这里扫全部 pending，而不是给每条连接维护一个"我欠着哪些 seq"的表：
 	// 断线是罕见路径，请求是热路径。per-request 维护那张表实测要付约 7% 吞吐
 	// （每个监听者两次 map 写），扫 pending 只在断线时付 O(pending × targets)。
-	e := Errf(RemoteDisconnected, "service id:%d connection lost before response", sid)
+	e := Errf(RemoteClientDisconnected, "service id:%d connection lost before response", sid)
 	for seq, s_call := range this.pending {
 		if !s_call.hasTarget(sid) {
 			continue
 		}
 		frame := &msg.Msg{T: msgtype.Res, Seq: seq}
-		setResponseError(frame, e)
+		setResponseError(frame, e, ServerInternal)
 		if w := this.settleLocked(sid, s.name, frame); w != nil {
 			writes = append(writes, *w)
 		}
@@ -539,7 +539,7 @@ func (this *server) dispatch_failed(sid uint32, server_seq uint64, e error) {
 	if !errors.As(e, &detail) {
 		detail = Err(ServerDispatchFailed, e.Error())
 	}
-	setResponseError(frame, detail)
+	setResponseError(frame, detail, ServerInternal)
 	this.settle(sid, this.service_name(sid), frame)
 }
 
@@ -586,7 +586,7 @@ func (this *server) settleLocked(sid uint32, serviceName string, m *msg.Msg) *pe
 	// 复用已结算的响应，清除监听端传入的请求字段。
 	*m = msg.Msg{T: msgtype.Res, Seq: s_call.origin_seq}
 	if len(s_call.errs) > 0 {
-		setResponseError(m, aggregateErrors(s_call.errs, ServerStandardError, ServerAggregateError))
+		setResponseError(m, aggregateErrors(s_call.errs, ServerStandardError, ServerAggregateError), ServerInternal)
 	}
 	if s_call.tn != nil {
 		s_call.tn.Stop()
@@ -643,7 +643,7 @@ func (this *server) release_timeout(server_seq uint64) {
 			T:   msgtype.Res,
 			Seq: s_call.origin_seq,
 		}
-		setResponseError(frame, Err(ServerDeadlineExceeded, "timeout waiting for listener"))
+		setResponseError(frame, Err(ServerDeadlineExceeded, "timeout waiting for listener"), ServerInternal)
 		this.write(s_call.origin_sid, frame)
 	}
 }

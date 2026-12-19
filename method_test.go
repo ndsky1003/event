@@ -48,7 +48,7 @@ func TestCallbackPanicIsolation(t *testing.T) {
 				func() error { stage.Store(1); panic("boom") },
 				func() error { stage.CompareAndSwap(1, 2); return nil },
 			)
-			if err == nil || err.Code != RemoteHandlerPanic || stage.Load() != 2 {
+			if err == nil || err.Code != RemoteClientHandlerPanic || stage.Load() != 2 {
 				t.Fatalf("panic 后未按顺序执行后续回调: %v, stage=%d", err, stage.Load())
 			}
 		})
@@ -67,7 +67,7 @@ func TestCallbackSharedDeadline(t *testing.T) {
 		func() error { stage.Store(3); return nil },
 	)
 	elapsed := time.Since(start)
-	if err == nil || err.Code != RemoteTimeout || stage.Load() != 2 {
+	if err == nil || err.Code != RemoteClientTimeout || stage.Load() != 2 {
 		t.Fatalf("超时后应跳过后续回调: %v, stage=%d", err, stage.Load())
 	}
 	if elapsed < ttl || elapsed > ttl+120*time.Millisecond {
@@ -81,7 +81,7 @@ func TestTimedCallbackGoexit(t *testing.T) {
 		func() error { runtime.Goexit(); return nil },
 		func() error { ran.Store(true); return nil },
 	)
-	if err == nil || err.Code != RemoteInternal || ran.Load() {
+	if err == nil || err.Code != RemoteClientInternal || ran.Load() {
 		t.Fatalf("Goexit 结算异常: %v", err)
 	}
 }
