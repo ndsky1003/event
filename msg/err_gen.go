@@ -9,12 +9,22 @@ import (
 // EncodeMsg implements msgp.Encodable
 func (z *Error) EncodeMsg(en *msgp.Writer) (err error) {
 	// map header, size 4
-	// write "c"
-	err = en.Append(0x84, 0xa1, 0x63)
+	// write "s"
+	err = en.Append(0x84, 0xa1, 0x73)
 	if err != nil {
 		return
 	}
-	err = en.WriteUint16(uint16(z.Code))
+	err = z.Source.EncodeMsg(en)
+	if err != nil {
+		err = msgp.WrapError(err, "Source")
+		return
+	}
+	// write "c"
+	err = en.Append(0xa1, 0x63)
+	if err != nil {
+		return
+	}
+	err = z.Code.EncodeMsg(en)
 	if err != nil {
 		err = msgp.WrapError(err, "Code")
 		return
@@ -46,16 +56,6 @@ func (z *Error) EncodeMsg(en *msgp.Writer) (err error) {
 			return
 		}
 	}
-	// write "t"
-	err = en.Append(0xa1, 0x74)
-	if err != nil {
-		return
-	}
-	err = en.WriteString(z.TraceID)
-	if err != nil {
-		err = msgp.WrapError(err, "TraceID")
-		return
-	}
 	return
 }
 
@@ -63,9 +63,20 @@ func (z *Error) EncodeMsg(en *msgp.Writer) (err error) {
 func (z *Error) MarshalMsg(b []byte) (o []byte, err error) {
 	o = msgp.Require(b, z.Msgsize())
 	// map header, size 4
+	// string "s"
+	o = append(o, 0x84, 0xa1, 0x73)
+	o, err = z.Source.MarshalMsg(o)
+	if err != nil {
+		err = msgp.WrapError(err, "Source")
+		return
+	}
 	// string "c"
-	o = append(o, 0x84, 0xa1, 0x63)
-	o = msgp.AppendUint16(o, uint16(z.Code))
+	o = append(o, 0xa1, 0x63)
+	o, err = z.Code.MarshalMsg(o)
+	if err != nil {
+		err = msgp.WrapError(err, "Code")
+		return
+	}
 	// string "m"
 	o = append(o, 0xa1, 0x6d)
 	o = msgp.AppendString(o, z.Msg)
@@ -76,15 +87,12 @@ func (z *Error) MarshalMsg(b []byte) (o []byte, err error) {
 	} else {
 		o = msgp.AppendBytes(o, z.Data)
 	}
-	// string "t"
-	o = append(o, 0xa1, 0x74)
-	o = msgp.AppendString(o, z.TraceID)
 	return
 }
 
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z *Error) Msgsize() (s int) {
-	s = 1 + 2 + msgp.Uint16Size + 2 + msgp.StringPrefixSize + len(z.Msg) + 2 + msgp.BytesPrefixSize + len(z.Data) + 2 + msgp.StringPrefixSize + len(z.TraceID)
+	s = 1 + 2 + z.Source.Msgsize() + 2 + z.Code.Msgsize() + 2 + msgp.StringPrefixSize + len(z.Msg) + 2 + msgp.BytesPrefixSize + len(z.Data)
 	return
 }
 
@@ -106,15 +114,17 @@ func (z *errorWire) DecodeMsg(dc *msgp.Reader) (err error) {
 			return
 		}
 		switch msgp.UnsafeString(field) {
+		case "s":
+			err = z.Source.DecodeMsg(dc)
+			if err != nil {
+				err = msgp.WrapError(err, "Source")
+				return
+			}
 		case "c":
-			{
-				var zb0002 uint16
-				zb0002, err = dc.ReadUint16()
-				if err != nil {
-					err = msgp.WrapError(err, "Code")
-					return
-				}
-				z.Code = T(zb0002)
+			err = z.Code.DecodeMsg(dc)
+			if err != nil {
+				err = msgp.WrapError(err, "Code")
+				return
 			}
 		case "m":
 			z.Msg, err = dc.ReadString()
@@ -139,12 +149,6 @@ func (z *errorWire) DecodeMsg(dc *msgp.Reader) (err error) {
 				if z.Data == nil {
 					z.Data = make([]byte, 0)
 				}
-			}
-		case "t":
-			z.TraceID, err = dc.ReadString()
-			if err != nil {
-				err = msgp.WrapError(err, "TraceID")
-				return
 			}
 		default:
 			err = dc.Skip()
@@ -175,15 +179,17 @@ func (z *errorWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 			return
 		}
 		switch msgp.UnsafeString(field) {
+		case "s":
+			bts, err = z.Source.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Source")
+				return
+			}
 		case "c":
-			{
-				var zb0002 uint16
-				zb0002, bts, err = msgp.ReadUint16Bytes(bts)
-				if err != nil {
-					err = msgp.WrapError(err, "Code")
-					return
-				}
-				z.Code = T(zb0002)
+			bts, err = z.Code.UnmarshalMsg(bts)
+			if err != nil {
+				err = msgp.WrapError(err, "Code")
+				return
 			}
 		case "m":
 			z.Msg, bts, err = msgp.ReadStringBytes(bts)
@@ -204,12 +210,6 @@ func (z *errorWire) UnmarshalMsg(bts []byte) (o []byte, err error) {
 				if z.Data == nil {
 					z.Data = make([]byte, 0)
 				}
-			}
-		case "t":
-			z.TraceID, bts, err = msgp.ReadStringBytes(bts)
-			if err != nil {
-				err = msgp.WrapError(err, "TraceID")
-				return
 			}
 		default:
 			bts, err = msgp.Skip(bts)

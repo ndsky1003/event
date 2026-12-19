@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"github.com/ndsky1003/event/v2/coder"
+	"github.com/ndsky1003/event/v2/errcode"
 	"github.com/ndsky1003/event/v2/msg"
 	"github.com/ndsky1003/event/v2/msgtype"
+	"github.com/ndsky1003/event/v2/source"
 )
 
 // service 服务端一条客户端连接的封装。
@@ -58,11 +60,11 @@ func (this *service) handshake(ctx context.Context) error {
 
 	body, err := this.conn.Read(5 * time.Second)
 	if err != nil {
-		return serverFailure(ServerInternal, "read verify req", err)
+		return serverFailure(errcode.InternalError, "read verify req", err)
 	}
 	var req msg.MsgVerifyReq
 	if _, err = coder.Decode(coder.Msgp, body, &req); err != nil {
-		return serverFailure(ServerInternal, "decode verify req", err)
+		return serverFailure(errcode.DecodeError, "decode verify req", err)
 	}
 
 	res := &msg.MsgVerifyRes{}
@@ -71,7 +73,7 @@ func (this *service) handshake(ctx context.Context) error {
 		if e := this.writeHandshakeRes(res); e != nil {
 			return e
 		}
-		return serverFailure(ClientUnauthorized, fmt.Sprintf("invalid secret,name:%s", req.Name), nil)
+		return serverFailure(errcode.Unauthorized, fmt.Sprintf("invalid secret,name:%s", req.Name), nil)
 	}
 	this.name = req.Name
 	return this.writeHandshakeRes(res)
@@ -80,10 +82,10 @@ func (this *service) handshake(ctx context.Context) error {
 func (this *service) writeHandshakeRes(res *msg.MsgVerifyRes) error {
 	body, err := coder.Encode(coder.Msgp, nil, res)
 	if err != nil {
-		return serverFailure(ServerInternal, "encode verify res", err)
+		return serverFailure(errcode.EncodeError, "encode verify res", err)
 	}
 	if err = this.conn.WriteToConn(5*time.Second, body); err != nil {
-		return serverFailure(ServerInternal, "write verify res", err)
+		return serverFailure(errcode.InternalError, "write verify res", err)
 	}
 	return nil
 }
@@ -92,7 +94,7 @@ func (this *service) writeHandshakeRes(res *msg.MsgVerifyRes) error {
 func (this *service) HandleMsg(conn *Conn, body []byte) error {
 	m, err := decodeFrame(body)
 	if err != nil {
-		return serverFailure(ServerInternal, "decode body", err)
+		return serverFailure(errcode.DecodeError, "decode body", err)
 	}
 	switch m.T {
 	case msgtype.Res:
@@ -110,12 +112,12 @@ func (this *service) HandleMsg(conn *Conn, body []byte) error {
 // Write 编码后投递给 Conn 的发送队列。
 // 不再自己维护 sendChan：Conn 里已经有了，而且会攒批 writev。
 func (this *service) Write(m *msg.Msg) error {
-	body, err := encodeFrame(m, ServerResponseTooLarge, ServerInternal)
+	body, err := encodeFrame(m, source.Server)
 	if err != nil {
-		return serverFailure(ServerInternal, "encode msg", err)
+		return serverFailure(errcode.EncodeError, "encode msg", err)
 	}
 	if err = this.conn.Write(body); err != nil {
-		return serverFailure(ServerDispatchFailed, "conn write", err)
+		return serverFailure(errcode.DispatchFailed, "conn write", err)
 	}
 	return nil
 }
@@ -123,7 +125,7 @@ func (this *service) Write(m *msg.Msg) error {
 // Close 关闭底层连接。幂等（Conn.Close 自身幂等）。
 func (this *service) Close() error {
 	if err := this.conn.Close(); err != nil {
-		return serverFailure(ServerInternal, "close conn", err)
+		return serverFailure(errcode.InternalError, "close conn", err)
 	}
 	return nil
 }

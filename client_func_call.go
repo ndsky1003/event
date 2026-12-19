@@ -9,13 +9,15 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/ndsky1003/event/v2/errcode"
 	"github.com/ndsky1003/event/v2/eventname"
 	"github.com/ndsky1003/event/v2/flags"
 	"github.com/ndsky1003/event/v2/msg"
 	"github.com/ndsky1003/event/v2/msgtype"
+	"github.com/ndsky1003/event/v2/source"
 )
 
-// callbackInfo 记录当前回调的位置。仅在需要包装错误时解析函数名和源码位置。
+// callbackInfo 记录当前回调的位置。仅在开启调试时解析函数名和源码位置。
 type callbackInfo struct {
 	topic   eventname.T
 	method  *method
@@ -24,8 +26,10 @@ type callbackInfo struct {
 	started time.Time
 }
 
-func (info callbackInfo) wrap(c *Client, req *msg.Msg, detail *Error) *Error {
-	if !req.Flag.Has(flags.WrapError) {
+func (info callbackInfo) wrap(c *Client, req *msg.Msg, detail *msg.Error) *msg.Error {
+	// 来源以当前请求为准，回调透传的嵌套调用错误也属于监听端。
+	detail.Source = source.RemoteClient
+	if !req.Flag.Has(flags.Debug) {
 		return detail
 	}
 	name := ""
@@ -40,16 +44,12 @@ func (info callbackInfo) wrap(c *Client, req *msg.Msg, detail *Error) *Error {
 			handler = fmt.Sprintf("%s(%s:%d)", fn.Name(), filepath.Base(file), line)
 		}
 	}
-	trace := ""
-	if detail.TraceID != "" {
-		trace = ",traceID:" + detail.TraceID
-	}
 	detail.Msg = fmt.Sprintf("[client:%s,topic:%s,event:%s,type:%s,serverSeq:%d,flag:%#x,"+
 		"coder:%s(%d),args:%d,bytes:%d,timeout:%s,elapsed:%s,"+
-		"stage:%s,callback:%d,handler:%s%s,err:%s]",
+		"stage:%s,callback:%d,handler:%s,err:%s]",
 		name, info.topic, req.EventName, req.T, req.Seq, req.Flag, req.Coder, req.Coder,
 		req.BodyCount, len(req.Data), time.Duration(req.TimeOut), time.Since(info.started),
-		info.stage, info.index, handler, trace, detail.Msg)
+		info.stage, info.index, handler, detail.Msg)
 	return detail
 }
 
@@ -62,23 +62,23 @@ func (this *Client) func_call(conn *Conn, req *msg.Msg) {
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.TimeOut))
 		defer cancel()
 	}
-	var errs []*Error
+	var errs []*msg.Error
 	info := callbackInfo{stage: "match"}
-	if req.Flag.Has(flags.WrapError) {
+	if req.Flag.Has(flags.Debug) {
 		info.started = time.Now()
 	}
 	// runtime.Goexit 会执行 defer，但 recover 返回 nil，需单独记录回调流程是否完成。
 	completed := false
 	defer func() {
 		if r := recover(); r != nil {
-			errs = append(errs, info.wrap(this, req, Errf(RemoteClientHandlerPanic, "回调 panic:%v", r)))
+			errs = append(errs, info.wrap(this, req, Errf(errcode.HandlerPanic, "回调 panic:%v", r)))
 		} else if !completed {
-			errs = append(errs, info.wrap(this, req, Err(RemoteClientInternal, "回调异常退出")))
+			errs = append(errs, info.wrap(this, req, Err(errcode.InternalError, "回调异常退出")))
 		}
 
-		var detail *Error
+		var detail *msg.Error
 		if len(errs) > 0 {
-			detail = aggregateErrors(errs, RemoteClientStandardError, RemoteClientAggregateError)
+			detail = aggregateErrors(errs, errcode.StandardError, source.RemoteClient)
 		}
 		// 通知只在监听端记录一次聚合错误，不写响应。
 		if req.T == msgtype.Send {
@@ -90,11 +90,11 @@ func (this *Client) func_call(conn *Conn, req *msg.Msg) {
 		res := &msg.Msg{T: msgtype.Res, Seq: req.Seq}
 		if detail != nil {
 			for _, e := range errs {
-				if e.Code == RemoteClientHandlerPanic {
+				if e.Code == errcode.HandlerPanic {
 					slog.Error("callback panic", "event", et, "err", e)
 				}
 			}
-			setResponseError(res, detail, RemoteClientInternal)
+			setResponseError(res, detail, source.RemoteClient)
 		}
 		if err := writeClientMessage(conn, res); err != nil {
 			slog.Error("func_call write res", "err", err)

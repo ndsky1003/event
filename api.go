@@ -3,6 +3,7 @@ package event
 import (
 	"reflect"
 
+	"github.com/ndsky1003/event/v2/errcode"
 	"github.com/ndsky1003/event/v2/eventname"
 	"github.com/ndsky1003/event/v2/msgtype"
 	"github.com/ndsky1003/event/v2/topic"
@@ -74,41 +75,41 @@ func (this *Client) Builder() *builder {
 // 正则 topic 的回调首参必须是 []string，用于接收正则匹配结果。
 func (this *Client) On(t eventname.T, Func any) error {
 	if t == "" {
-		return clientFailure(ClientInvalidArgs, "eventname must not empty", nil)
+		return clientFailure(errcode.InvalidArgs, "eventname must not empty", nil)
 	}
 	rv := reflect.ValueOf(Func)
 	if !rv.IsValid() {
-		return clientFailure(ClientInvalidArgs, "regist func is nil", nil)
+		return clientFailure(errcode.InvalidArgs, "regist func is nil", nil)
 	}
 	if rv.Kind() != reflect.Func {
-		return clientFailure(ClientInvalidArgs, "on a not func", nil)
+		return clientFailure(errcode.InvalidArgs, "on a not func", nil)
 	}
 	if rv.IsNil() {
-		return clientFailure(ClientInvalidArgs, "regist func is nil", nil)
+		return clientFailure(errcode.InvalidArgs, "regist func is nil", nil)
 	}
 	rt := rv.Type()
 	if rt.NumOut() != 1 {
-		return clientFailure(ClientReturnInvalid, "on regist func must has 1 return value", nil)
+		return clientFailure(errcode.ReturnInvalid, "on regist func must has 1 return value", nil)
 	}
 	if rt.Out(0) != errType {
-		return clientFailure(ClientReturnInvalid, "on regist func must has 1 return value of error", nil)
+		return clientFailure(errcode.ReturnInvalid, "on regist func must has 1 return value of error", nil)
 	}
 	if rt.IsVariadic() {
-		return clientFailure(ClientInvalidArgs, "variadic callbacks are not supported", nil)
+		return clientFailure(errcode.InvalidArgs, "variadic callbacks are not supported", nil)
 	}
 	inCount := rt.NumIn()
 	length := inCount
 	newtp, err := topic.New(t)
 	if err != nil {
-		return clientFailure(ClientInvalidArgs, "invalid topic", err)
+		return clientFailure(errcode.InvalidArgs, "invalid topic", err)
 	}
 	var inStart int
 	if newtp.IsReg {
 		if inCount < 1 {
-			return clientFailure(ClientInvalidArgs, "regist reg Func, first param must exist", nil)
+			return clientFailure(errcode.InvalidArgs, "regist reg Func, first param must exist", nil)
 		}
 		if rt.In(0) != sliceType {
-			return clientFailure(ClientInvalidArgs, "regist reg Func, first param must []string type", nil)
+			return clientFailure(errcode.InvalidArgs, "regist reg Func, first param must []string type", nil)
 		}
 		inStart = 1
 		inCount = inCount - 1
@@ -117,7 +118,14 @@ func (this *Client) On(t eventname.T, Func any) error {
 	argsType := make([]*argType, 0, inCount)
 	for i := inStart; i < length; i++ {
 		at := rt.In(i)
-		argsType = append(argsType, &argType{at: at})
+		isPtr := at.Kind() == reflect.Pointer
+		if isPtr {
+			at = at.Elem()
+			if at.Kind() == reflect.Pointer {
+				return clientFailure(errcode.InvalidArgs, "callback arguments support only one pointer level", nil)
+			}
+		}
+		argsType = append(argsType, &argType{at: at, isPtr: isPtr})
 	}
 	mType := &method{
 		function:  rv,

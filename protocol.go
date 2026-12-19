@@ -4,8 +4,10 @@ import (
 	"fmt"
 
 	"github.com/ndsky1003/event/v2/coder"
+	"github.com/ndsky1003/event/v2/errcode"
 	"github.com/ndsky1003/event/v2/msg"
 	"github.com/ndsky1003/event/v2/msgtype"
+	"github.com/ndsky1003/event/v2/source"
 	"github.com/tinylib/msgp/msgp"
 )
 
@@ -37,7 +39,7 @@ func decodeFrame(body []byte) (*msg.Msg, error) {
 }
 
 // encodeFrame 拒绝超长请求。超长响应保留原序号，改发短错误以结算请求。
-func encodeFrame(m *msg.Msg, tooLarge, fallback T) ([]byte, error) {
+func encodeFrame(m *msg.Msg, src source.T) ([]byte, error) {
 	body, err := coder.Encode(coder.Msgp, nil, m)
 	if err != nil {
 		return nil, err
@@ -50,32 +52,37 @@ func encodeFrame(m *msg.Msg, tooLarge, fallback T) ([]byte, error) {
 	}
 
 	short := &msg.Msg{T: msgtype.Res, Seq: m.Seq}
-	setResponseError(short, Err(tooLarge, "response exceeds frame size limit"), fallback)
+	setResponseError(short, Err(errcode.ResponseTooLarge, "response exceeds frame size limit"), src)
 	return coder.Encode(coder.Msgp, nil, short)
 }
 
 // setResponseError 编码错误详情，编码失败时使用当前响应方的内部错误码。
-func setResponseError(res *msg.Msg, detail *Error, fallback T) {
+func setResponseError(res *msg.Msg, detail *msg.Error, src source.T) {
+	// 单个错误经过服务端转发时保留原始来源。
+	if detail.Source == source.Unknown {
+		detail = detail.WithSource(src)
+	}
 	data, err := detail.MarshalMsg(nil)
 	if err != nil {
-		data, _ = Err(fallback, "encode response error").MarshalMsg(nil)
+		data, _ = Err(errcode.InternalError, "encode response error").WithSource(src).MarshalMsg(nil)
 	}
 	res.BodyCount = 1
 	res.Data = data
 }
 
 // responseError 只有空的成功响应可以返回 nil。损坏的错误体也必须结算请求。
-func responseError(res *msg.Msg) *Error {
+func responseError(res *msg.Msg, receiver source.T) *msg.Error {
 	if res.BodyCount == 0 && len(res.Data) == 0 {
 		return nil
 	}
 	if res.BodyCount != 1 {
-		return clientFailure(ClientDecodeError, "invalid response body count", nil)
+		return Err(errcode.DecodeError, "invalid response body count").WithSource(receiver)
 	}
-	var detail Error
+	var detail msg.Error
 	rest, err := detail.UnmarshalMsg(res.Data)
-	if err != nil || len(rest) != 0 || detail.Code == 0 {
-		return clientFailure(ClientDecodeError, "invalid response error", err)
+	// 0 是合法的 errcode.StandardError，必须区分显式零值与缺失的错误码。
+	if err != nil || len(rest) != 0 || (detail.Code == errcode.StandardError && !msgp.HasKey("c", res.Data)) {
+		return Err(errcode.DecodeError, "invalid response error").WithSource(receiver).WithCause(err)
 	}
 	return &detail
 }

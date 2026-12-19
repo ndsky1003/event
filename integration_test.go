@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"github.com/ndsky1003/event/v2/coder"
+	"github.com/ndsky1003/event/v2/errcode"
 	"github.com/ndsky1003/event/v2/eventname"
 	"github.com/ndsky1003/event/v2/msg"
 	"github.com/ndsky1003/event/v2/msgtype"
+	"github.com/ndsky1003/event/v2/source"
 	"github.com/ndsky1003/event/v2/topic"
 )
 
@@ -712,7 +714,7 @@ func TestDispatchFailureReleasesPending(t *testing.T) {
 	if err == nil {
 		t.Fatal("投递失败应该把错误回给发布者，结果 err=nil")
 	}
-	requireCode(t, err, ServerServiceNotFound)
+	requireSource(t, err, errcode.ServiceNotFound, source.Server)
 	t.Logf("投递失败快速返回：耗时=%v err=%v", cost.Round(time.Millisecond), err)
 }
 
@@ -795,7 +797,7 @@ func TestListenerDeathReleasesPending(t *testing.T) {
 		if c.Err == nil {
 			t.Fatal("监听者断线后应该回一个错误，结果 err=nil")
 		}
-		requireCode(t, c.Err, RemoteClientDisconnected)
+		requireSource(t, c.Err, errcode.Disconnected, source.RemoteClient)
 		if !strings.Contains(c.Err.Error(), "connection lost") {
 			t.Logf("错误内容: %v", c.Err)
 		}
@@ -818,7 +820,7 @@ func TestCallbackTypedNil(t *testing.T) {
 	const name = "itest.typednil"
 	var ranNext atomic.Bool
 	if err := c.On(name, func() error {
-		var err *Error
+		var err *msg.Error
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -832,7 +834,7 @@ func TestCallbackTypedNil(t *testing.T) {
 	waitForRegistration(t, c)
 	select {
 	case call := <-c.EmitAsync(name).Done:
-		requireCode(t, call.Err, RemoteClientInternal)
+		requireSource(t, call.Err, errcode.InternalError, source.RemoteClient)
 		if !ranNext.Load() {
 			t.Fatal("类型化 nil 中断了后续回调")
 		}
@@ -862,9 +864,9 @@ func TestCallbackGoexit(t *testing.T) {
 	waitForRegistration(t, c)
 	select {
 	case call := <-c.EmitAsync(name).Done:
-		var detail *Error
-		if !errors.As(call.Err, &detail) || detail.Code != RemoteClientInternal {
-			t.Fatalf("期望 RemoteClientInternal，实际为 %v", call.Err)
+		var detail *msg.Error
+		if !errors.As(call.Err, &detail) || detail.Code != errcode.InternalError {
+			t.Fatalf("期望 errcode.InternalError，实际为 %v", call.Err)
 		}
 		if call.Res == nil || call.Res.BodyCount != 1 {
 			t.Fatalf("期望收到错误响应，实际为 %+v", call.Res)
@@ -932,7 +934,7 @@ func TestRequestTimeoutOverride(t *testing.T) {
 	}
 	for _, ttl := range []time.Duration{0, -1} {
 		call := send(ttl)
-		requireCode(t, call.Err, ServerDeadlineExceeded)
+		requireSource(t, call.Err, errcode.DeadlineExceeded, source.Server)
 		if call.Req.TimeOut != 0 || call.Res == nil {
 			t.Fatal("禁用客户端计时后应使用服务端默认超时")
 		}
@@ -948,7 +950,7 @@ func TestClientTimeoutWithoutResponse(t *testing.T) {
 	c.SetConn(New(ctx, socket, c))
 	select {
 	case call := <-c.EmitAsync("no.response").Done:
-		requireCode(t, call.Err, ClientDeadlineExceeded)
+		requireSource(t, call.Err, errcode.DeadlineExceeded, source.Client)
 		if call.Res != nil || !errors.Is(call.Err, context.DeadlineExceeded) {
 			t.Fatalf("本地超时结算异常: %v", call.Err)
 		}
@@ -989,13 +991,13 @@ func TestClientCallTimeout(t *testing.T) {
 	case <-timed.Done:
 		// 发布端、服务端和监听端独立计时，任一方的超时都可能先结算。
 		if timed.Res == nil {
-			requireCode(t, timed.Err, ClientDeadlineExceeded)
+			requireSource(t, timed.Err, errcode.DeadlineExceeded, source.Client)
 			if !errors.Is(timed.Err, context.DeadlineExceeded) {
 				t.Fatalf("客户端超时未保留原始错误: %v", timed.Err)
 			}
 		} else {
-			var detail *Error
-			if !errors.As(timed.Err, &detail) || (detail.Code != ServerDeadlineExceeded && detail.Code != RemoteClientTimeout) {
+			var detail *msg.Error
+			if !errors.As(timed.Err, &detail) || detail.Code != errcode.DeadlineExceeded || (detail.Source != source.Server && detail.Source != source.RemoteClient) {
 				t.Fatalf("期望服务端或监听端超时，得到 %v", timed.Err)
 			}
 		}
@@ -1248,7 +1250,7 @@ func TestRegistrationRetryUsesFreshCall(t *testing.T) {
 	first := next()
 	seq := first.Req.Seq
 	retry := &msg.Msg{T: msgtype.Res, Seq: seq}
-	setResponseError(retry, Err(ServerInternal, "retry"), ServerInternal)
+	setResponseError(retry, Err(errcode.InternalError, "retry"), source.Server)
 	s.resolve(retry)
 	second := next()
 	if first == second || first.Done == second.Done || first.Req.Seq != seq || second.Req.Seq <= seq || second.Err != nil {
@@ -1271,11 +1273,11 @@ func TestClientConnectionErrors(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Client{ctx: ctx, cancel: cancel, opt: ClientOptions().SetCoderType(coder.Msgp)}
 	defer c.Close()
-	check := func(call *Call, want *Error) {
+	check := func(call *Call, want *msg.Error) {
 		t.Helper()
 		select {
 		case result := <-call.Done:
-			var detail *Error
+			var detail *msg.Error
 			if !errors.As(result.Err, &detail) || detail.Code != want.Code {
 				t.Fatalf("期望错误码 %d，实际为 %v", want.Code, result.Err)
 			}
@@ -1448,7 +1450,7 @@ func TestCallbackRepliesOnReceivingConnection(t *testing.T) {
 				if _, err := coder.Decode(coder.Msgp, f.body, &reply); err != nil {
 					t.Fatal(err)
 				}
-				if reply.Seq != 42 || reply.T != msgtype.Res || (responseError(&reply) != nil) != (name == "panic") {
+				if reply.Seq != 42 || reply.T != msgtype.Res || (responseError(&reply, source.Client) != nil) != (name == "panic") {
 					t.Fatalf("收到意外响应: %+v", reply)
 				}
 			case f := <-replacement.sendChan:

@@ -5,142 +5,130 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/ndsky1003/event/v2/errcode"
 	"github.com/ndsky1003/event/v2/msg"
+	"github.com/ndsky1003/event/v2/source"
 )
 
 // 以下哨兵错误由所有调用共享，请勿修改其字段。
 var (
-	ErrConnClosed      = Err(ClientClosed, "ErrConnClosed")              // 客户端主动关闭，或底层 Conn 已关闭。
-	ErrClientNoConnect = Err(ClientNotConnected, "client not connected") // 尚未建立连接，或断线后尚未重连。
-	ErrClientConnReset = Err(ClientConnReset, "client connection reset") // 会话已失效或被替换，包括 SetConn 清理旧会话的未完成请求。
-	ErrClient          = Err(ClientInternal, "ErrClient")
-	ErrServer          = Err(ServerInternal, "ErrServer")
-	ErrRemoteClient    = Err(RemoteClientInternal, "ErrRemoteClient")
+	ErrConnClosed      = Err(errcode.Closed, "ErrConnClosed")                                        // 底层连接已关闭，来源由上层确定。
+	ErrClientNoConnect = Err(errcode.NotConnected, "client not connected").WithSource(source.Client) // 尚未建立连接，或断线后尚未重连。
+	ErrClientConnReset = Err(errcode.ConnReset, "client connection reset").WithSource(source.Client) // 会话已失效或被替换，包括 SetConn 清理旧会话的未完成请求。
+	ErrClient          = Err(errcode.InternalError, "ErrClient").WithSource(source.Client)
+	ErrServer          = Err(errcode.InternalError, "ErrServer").WithSource(source.Server)
+	ErrRemoteClient    = Err(errcode.InternalError, "ErrRemoteClient").WithSource(source.RemoteClient)
 )
 
 var sliceType = reflect.TypeFor[[]string]()
 var errType = reflect.TypeFor[error]()
 
-// 错误码和错误结构统一由 msg 包定义，保留 event 包的调用方式。
-type T = msg.T
-type Error = msg.Error
-
-const (
-	ClientInternal         = msg.ClientInternal
-	ClientStandardError    = msg.ClientStandardError
-	ClientUnauthorized     = msg.ClientUnauthorized
-	ClientInvalidArgs      = msg.ClientInvalidArgs
-	ClientReturnInvalid    = msg.ClientReturnInvalid
-	ClientDeadlineExceeded = msg.ClientDeadlineExceeded
-	ClientNotConnected     = msg.ClientNotConnected
-	ClientConnReset        = msg.ClientConnReset
-	ClientClosed           = msg.ClientClosed
-	ClientEncodeError      = msg.ClientEncodeError
-	ClientDecodeError      = msg.ClientDecodeError
-
-	ServerInternal           = msg.ServerInternal
-	ServerStandardError      = msg.ServerStandardError
-	ServerServiceUnavailable = msg.ServerServiceUnavailable
-	ServerDeadlineExceeded   = msg.ServerDeadlineExceeded
-	ServerServiceNotFound    = msg.ServerServiceNotFound
-	ServerDispatchFailed     = msg.ServerDispatchFailed
-	ServerResponseTooLarge   = msg.ServerResponseTooLarge
-	ServerAggregateError     = msg.ServerAggregateError
-
-	RemoteClientStandardError    = msg.RemoteClientStandardError
-	RemoteClientInternal         = msg.RemoteClientInternal
-	RemoteClientDecodeError      = msg.RemoteClientDecodeError
-	RemoteClientHandlerPanic     = msg.RemoteClientHandlerPanic
-	RemoteClientDisconnected     = msg.RemoteClientDisconnected
-	RemoteClientAggregateError   = msg.RemoteClientAggregateError
-	RemoteClientTimeout          = msg.RemoteClientTimeout
-	RemoteClientResponseTooLarge = msg.RemoteClientResponseTooLarge
-
-	BusinessStandardError = msg.BusinessStandardError
-)
-
-func Err(code T, message string) *Error {
+func Err(code errcode.T, message string) *msg.Error {
 	return msg.Err(code, message)
 }
 
-func Errf(code T, format string, args ...any) *Error {
+func Errf(code errcode.T, format string, args ...any) *msg.Error {
 	return msg.Errf(code, format, args...)
 }
 
 // Wrap 为原始错误附加状态码，保留本地错误链。传入 nil 时返回 nil。
-func Wrap(code T, cause error) error {
+func Wrap(code errcode.T, cause error) error {
 	return msg.Wrap(code, cause)
 }
 
 // Wrapf 在原始错误文本前添加格式化的上下文。传入 nil 时返回 nil。
-func Wrapf(code T, cause error, format string, args ...any) error {
+func Wrapf(code errcode.T, cause error, format string, args ...any) error {
 	return msg.Wrapf(code, cause, format, args...)
 }
 
 // failure 保留分类哨兵和底层原因，避免在错误文本中重复拼接状态码。
-func failure(code T, text string, causes ...error) *Error {
-	return Err(code, text).WithCause(causes...)
+func failure(src source.T, code errcode.T, text string, causes ...error) *msg.Error {
+	return Err(code, text).WithSource(src).WithCause(causes...)
 }
 
-func clientFailure(code T, text string, cause error) *Error {
+func clientFailure(code errcode.T, text string, cause error) *msg.Error {
 	if cause != nil {
 		text += ": " + cause.Error()
 	}
-	return failure(code, text, ErrClient, cause)
+	return failure(source.Client, code, text, ErrClient, cause)
 }
 
-func serverFailure(code T, text string, cause error) *Error {
+func serverFailure(code errcode.T, text string, cause error) *msg.Error {
 	if cause != nil {
 		text += ": " + cause.Error()
 	}
-	return failure(code, text, ErrServer, cause)
+	return failure(source.Server, code, text, ErrServer, cause)
 }
 
-// ToError 按业务回调的错误规则将 err 转为 *Error。传入 nil 时返回 nil。
-// 普通错误和零码错误使用 BusinessStandardError，类型化 nil 指针使用 RemoteClientInternal。
+// safeError 只捕获 Error() 自身的 panic，允许调用方保留已转换的错误详情。
+func safeError(err error) (text string, ok bool) {
+	defer func() {
+		if recover() != nil {
+			text, ok = "", false
+		}
+	}()
+	return err.Error(), true
+}
+
+func businessError(err error) *msg.Error {
+	text, ok := safeError(err)
+	if !ok {
+		return Errf(errcode.InternalError, "回调错误的 Error() 方法发生 panic: %T", err)
+	}
+	return Err(errcode.BusinessStandardError, text)
+}
+
+// ToError 按业务回调的错误规则将 err 转为 *msg.Error。传入 nil 时返回 nil。
+// 普通错误使用 errcode.BusinessStandardError，类型化 nil 指针使用 errcode.InternalError。
 // 显式错误码优先，多个独立错误分支按回调规则聚合。
-func ToError(err error) *Error {
+func ToError(err error) *msg.Error {
 	if err == nil {
 		return nil
 	}
 	for current := err; current != nil; {
 		if v := reflect.ValueOf(current); v.Kind() == reflect.Pointer && v.IsNil() {
-			// 例如回调将 (*Error)(nil) 作为 error 返回，接口保留了 *Error 类型，
+			// 例如回调将 (*msg.Error)(nil) 作为 error 返回，接口保留了 *msg.Error 类型，
 			// 因此 err != nil，但读取底层指针的 Code 字段会 panic。
-			return Errf(RemoteClientInternal, "回调返回了类型化 nil 错误: %T", current)
+			return Errf(errcode.InternalError, "回调返回了类型化 nil 错误: %T", current)
 		}
 		switch e := current.(type) {
-		case *Error:
-			if e.Code == 0 {
-				return Err(BusinessStandardError, err.Error())
-			}
+		case *msg.Error:
 			result := *e
-			result.Msg = err.Error()
+			if text, ok := safeError(err); ok {
+				result.Msg = text
+			}
 			return &result
 		case interface{ Unwrap() []error }:
 			return convertJoinedError(err, e.Unwrap())
 		case interface{ Unwrap() error }:
 			current = e.Unwrap()
 		default:
-			return Err(BusinessStandardError, err.Error())
+			return businessError(err)
 		}
 	}
-	return Err(BusinessStandardError, err.Error())
+	return businessError(err)
 }
 
-func convertJoinedError(err error, children []error) *Error {
-	parts := make([]*Error, 0, len(children))
+func convertJoinedError(err error, children []error) *msg.Error {
+	parts := make([]*msg.Error, 0, len(children))
 	for _, child := range children {
 		if child != nil {
 			parts = append(parts, ToError(child))
 		}
 	}
 	if len(parts) == 0 {
-		return Err(BusinessStandardError, err.Error())
+		return businessError(err)
 	}
 
-	result := aggregateErrors(parts, BusinessStandardError, RemoteClientAggregateError)
-	text, joined := err.Error(), errors.Join(children...).Error()
+	result := aggregateErrors(parts, errcode.BusinessStandardError, source.Unknown)
+	text, ok := safeError(err)
+	if !ok {
+		return result
+	}
+	joined, ok := safeError(errors.Join(children...))
+	if !ok {
+		return result
+	}
 	// 保留外层包装。多个 %w 改变了排版时，将业务明细另起一行。
 	if result.Msg == joined {
 		result.Msg = text
@@ -153,7 +141,7 @@ func convertJoinedError(err error, children []error) *Error {
 }
 
 // 单个错误完整保留。多个错误合并文本，避免把其中一个业务码当作整个调用的结果。
-func aggregateErrors(errs []*Error, standard, aggregate T) *Error {
+func aggregateErrors(errs []*msg.Error, standard errcode.T, src source.T) *msg.Error {
 	if len(errs) == 1 {
 		return errs[0]
 	}
@@ -163,13 +151,13 @@ func aggregateErrors(errs []*Error, standard, aggregate T) *Error {
 		if e.IsStandard() {
 			all[i] = e.Msg
 		} else {
-			code = aggregate
+			code = errcode.AggregateError
 			all[i] = e.Detail()
 		}
 	}
-	return Err(code, strings.Join(all, "\n"))
+	return Err(code, strings.Join(all, "\n")).WithSource(src)
 }
 
-func connectionError(reason *Error) *Error {
-	return reason.WithCause(reason, ErrClient)
+func connectionError(reason *msg.Error) *msg.Error {
+	return reason.WithSource(source.Client).WithCause(reason, ErrClient)
 }

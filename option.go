@@ -10,7 +10,7 @@ type ClientOption struct {
 	name           *string
 	secret         *string
 	check_interval *time.Duration //链接检测,不能说断链了就马上去连,这会造成不必要的资源消耗。单位就是 time.Duration 本身,不要再乘 time.Second
-	is_wrap_error  *bool
+	debug          *bool
 	coder_type     *coder.T //事件参数的编码方式,默认为 Msgp
 	connOption
 	timeout *time.Duration //等待所有监听者响应的超时。单位就是 time.Duration 本身,不要再乘 time.Second
@@ -54,11 +54,12 @@ func (this *ClientOption) SetHeartInterval(t time.Duration) *ClientOption {
 	return this
 }
 
-func (this *ClientOption) SetIsWrapError(b bool) *ClientOption {
+// SetDebug 设置是否在错误文本中附加调试上下文，默认开启。
+func (this *ClientOption) SetDebug(b bool) *ClientOption {
 	if this == nil {
 		return this
 	}
-	this.is_wrap_error = &b
+	this.debug = &b
 	return this
 }
 
@@ -104,8 +105,8 @@ func (this *ClientOption) merge(opt *ClientOption) {
 		this.secret = opt.secret
 	}
 
-	if opt.is_wrap_error != nil {
-		this.is_wrap_error = opt.is_wrap_error
+	if opt.debug != nil {
+		this.debug = opt.debug
 	}
 	if opt.coder_type != nil {
 		this.coder_type = opt.coder_type
@@ -174,9 +175,9 @@ func (this *ServerOption) SetSecret(secret string) *ServerOption {
 }
 
 type SendOption struct {
-	timeout     *time.Duration
-	ct          *coder.T
-	is_wrap_err *bool
+	timeout *time.Duration
+	ct      *coder.T
+	debug   *bool
 }
 
 func SendOptions() *SendOption {
@@ -201,13 +202,12 @@ func (this *SendOption) SetCoderType(t coder.T) *SendOption {
 	return this
 }
 
-// SetIsWrapError 设置本次发送是否包装错误，覆盖客户端的默认值。
-// 该值会写进 msg.Msg.Flag 随消息贯穿整条链路，控制远端监听者、服务端与发布者自身的错误包装。
-func (this *SendOption) SetIsWrapError(b bool) *SendOption {
+// SetDebug 覆盖本次发送的调试选项，不影响错误码、来源或哨兵错误匹配。
+func (this *SendOption) SetDebug(b bool) *SendOption {
 	if this == nil {
 		return this
 	}
-	this.is_wrap_err = &b
+	this.debug = &b
 	return this
 }
 
@@ -228,8 +228,8 @@ func (this *SendOption) merge(opt *SendOption) {
 	if opt.ct != nil {
 		this.ct = opt.ct
 	}
-	if opt.is_wrap_err != nil {
-		this.is_wrap_err = opt.is_wrap_err
+	if opt.debug != nil {
+		this.debug = opt.debug
 	}
 }
 
@@ -240,8 +240,8 @@ func (this *SendOption) mergeClientOption(opt *ClientOption) *SendOption {
 	if this.ct == nil && opt.coder_type != nil {
 		this.ct = opt.coder_type
 	}
-	if this.is_wrap_err == nil && opt.is_wrap_error != nil {
-		this.is_wrap_err = opt.is_wrap_error
+	if this.debug == nil && opt.debug != nil {
+		this.debug = opt.debug
 	}
 	return this
 }

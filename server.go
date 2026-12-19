@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"github.com/antlabs/timer"
+	"github.com/ndsky1003/event/v2/errcode"
 	"github.com/ndsky1003/event/v2/eventname"
 	"github.com/ndsky1003/event/v2/flags"
 	"github.com/ndsky1003/event/v2/msg"
 	"github.com/ndsky1003/event/v2/msgtype"
+	"github.com/ndsky1003/event/v2/source"
 	"github.com/ndsky1003/event/v2/topic"
 )
 
@@ -67,8 +69,8 @@ type server_call struct {
 	// （先收到 Res、之后连接又断了）就会把 uint64 计数减成负数，
 	// pending 永远等不到 0，只能靠 Timeout 收尾。
 	settled map[uint32]struct{}
-	errs    []*Error
-	// 响应不携带请求标志，聚合时使用发布者的包装选项。
+	errs    []*msg.Error
+	// 响应不携带请求标志，聚合时使用发布者的调试选项。
 	flag flags.T
 	// t 原始请求的消息类型。settleLocked 靠它区分 ReqFastest（谁先回谁赢，
 	// leftCount 没归零也要立即结算）与 Req（等所有监听者回包）。
@@ -260,7 +262,7 @@ func (this *server) Shutdown() error {
 	var errs []error
 	for _, l := range listeners {
 		if err := l.Close(); err != nil {
-			errs = append(errs, serverFailure(ServerInternal, "close listener", err))
+			errs = append(errs, serverFailure(errcode.InternalError, "close listener", err))
 		}
 	}
 	// 等监听流程退出，确保所有 connWg.Add 已完成。
@@ -279,7 +281,7 @@ func (this *server) Shutdown() error {
 	this.tm.Stop()
 
 	if len(errs) > 0 {
-		return Wrap(ServerInternal, errors.Join(errs...))
+		return serverFailure(errcode.InternalError, "shutdown", errors.Join(errs...))
 	}
 	return nil
 }
@@ -379,13 +381,13 @@ func (this *server) closeLocked(sid uint32, isCloseSon bool) (writes []pendingWr
 	// 这里扫全部 pending，而不是给每条连接维护一个"我欠着哪些 seq"的表：
 	// 断线是罕见路径，请求是热路径。per-request 维护那张表实测要付约 7% 吞吐
 	// （每个监听者两次 map 写），扫 pending 只在断线时付 O(pending × targets)。
-	e := Errf(RemoteClientDisconnected, "service id:%d connection lost before response", sid)
+	e := Errf(errcode.Disconnected, "service id:%d connection lost before response", sid).WithSource(source.RemoteClient)
 	for seq, s_call := range this.pending {
 		if !s_call.hasTarget(sid) {
 			continue
 		}
 		frame := &msg.Msg{T: msgtype.Res, Seq: seq}
-		setResponseError(frame, e, ServerInternal)
+		setResponseError(frame, e, source.Server)
 		if w := this.settleLocked(sid, s.name, frame); w != nil {
 			writes = append(writes, *w)
 		}
@@ -535,11 +537,11 @@ func (this *server) req(sid uint32, frame *msg.Msg) {
 // 不必再等 Timeout。
 func (this *server) dispatch_failed(sid uint32, server_seq uint64, e error) {
 	frame := &msg.Msg{T: msgtype.Res, Seq: server_seq}
-	var detail *Error
+	var detail *msg.Error
 	if !errors.As(e, &detail) {
-		detail = Err(ServerDispatchFailed, e.Error())
+		detail = Err(errcode.DispatchFailed, e.Error())
 	}
-	setResponseError(frame, detail, ServerInternal)
+	setResponseError(frame, detail, source.Server)
 	this.settle(sid, this.service_name(sid), frame)
 }
 
@@ -569,8 +571,8 @@ func (this *server) settleLocked(sid uint32, serviceName string, m *msg.Msg) *pe
 	s_call.settled[sid] = struct{}{}
 	s_call.serverReqCount--
 	leftCount := s_call.serverReqCount
-	if detail := responseError(m); detail != nil {
-		if s_call.flag.Has(flags.WrapError) {
+	if detail := responseError(m, source.Server); detail != nil {
+		if s_call.flag.Has(flags.Debug) {
 			detail.Msg = fmt.Sprintf("Name:[%s],listenerSID:%d,publisherSID:%d,publisherSeq:%d,Err:[%s]", serviceName, sid, s_call.origin_sid, s_call.origin_seq, detail.Msg)
 		}
 		s_call.errs = append(s_call.errs, detail)
@@ -586,7 +588,7 @@ func (this *server) settleLocked(sid uint32, serviceName string, m *msg.Msg) *pe
 	// 复用已结算的响应，清除监听端传入的请求字段。
 	*m = msg.Msg{T: msgtype.Res, Seq: s_call.origin_seq}
 	if len(s_call.errs) > 0 {
-		setResponseError(m, aggregateErrors(s_call.errs, ServerStandardError, ServerAggregateError), ServerInternal)
+		setResponseError(m, aggregateErrors(s_call.errs, errcode.StandardError, source.Server), source.Server)
 	}
 	if s_call.tn != nil {
 		s_call.tn.Stop()
@@ -602,13 +604,13 @@ func (this *server) write(sid uint32, m *msg.Msg) error {
 	// Shutdown 之后不再投递：一是没意义，二是断连接时 closeLocked 会结算一批
 	// 欠着的响应，那些回包正好都要 write 出去，不在这里挡住就会刷一堆错误日志。
 	if this.closed.Load() {
-		return serverFailure(ServerServiceUnavailable, "server shutdown", nil)
+		return serverFailure(errcode.ServiceUnavailable, "server shutdown", nil)
 	}
 	this.l.Lock()
 	s, ok := this.services[sid]
 	this.l.Unlock()
 	if !ok {
-		return serverFailure(ServerServiceNotFound, fmt.Sprintf("service id:%d not found", sid), nil)
+		return serverFailure(errcode.ServiceNotFound, fmt.Sprintf("service id:%d not found", sid), nil)
 	}
 	if err := s.Write(m); err != nil {
 		slog.Error("write", "err", err)
@@ -643,7 +645,7 @@ func (this *server) release_timeout(server_seq uint64) {
 			T:   msgtype.Res,
 			Seq: s_call.origin_seq,
 		}
-		setResponseError(frame, Err(ServerDeadlineExceeded, "timeout waiting for listener"), ServerInternal)
+		setResponseError(frame, Err(errcode.DeadlineExceeded, "timeout waiting for listener"), source.Server)
 		this.write(s_call.origin_sid, frame)
 	}
 }

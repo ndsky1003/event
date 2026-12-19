@@ -8,10 +8,11 @@ import (
 	"time"
 
 	"github.com/antlabs/timer"
+	"github.com/ndsky1003/event/v2/errcode"
 	"github.com/ndsky1003/event/v2/eventname"
-	"github.com/ndsky1003/event/v2/flags"
 	"github.com/ndsky1003/event/v2/msg"
 	"github.com/ndsky1003/event/v2/msgtype"
+	"github.com/ndsky1003/event/v2/source"
 )
 
 // session 只服务一条连接。注册重试、回包和超时都在原会话上完成。
@@ -81,7 +82,7 @@ func (s *session) on(req msg.Msg) {
 
 // resolve 把响应结算到对应的 Call 上
 func (s *session) resolve(got *msg.Msg) {
-	detail := responseError(got)
+	detail := responseError(got, source.Client)
 	s.mu.Lock()
 	call := s.takePendingLocked(got.Seq)
 	if call != nil && call.Req.T == msgtype.On && detail == nil {
@@ -93,9 +94,12 @@ func (s *session) resolve(got *msg.Msg) {
 	}
 	call.Res = got
 	if detail != nil {
-		if call.Req.Flag.Has(flags.WrapError) {
+		// 按来源恢复本地错误链，调试开关只影响错误文本。
+		if detail.Source == source.Client {
+			detail = detail.WithCause(append([]error{ErrClient}, detail.Unwrap()...)...)
+		} else {
 			causes := append([]error{ErrServer}, detail.Unwrap()...)
-			if (detail.Code >= RemoteClientStandardError && detail.Code < RemoteClientStandardError+100) || detail.Code >= BusinessStandardError {
+			if detail.Source == source.RemoteClient {
 				causes = append(causes, ErrRemoteClient)
 			}
 			detail = detail.WithCause(causes...)
@@ -144,7 +148,7 @@ func (s *session) sendCall(call *Call) {
 }
 
 // track 在写入前登记请求。选择会话后如果已切换连接，不能再把请求交给旧会话。
-func (s *session) track(call *Call) *Error {
+func (s *session) track(call *Call) *msg.Error {
 	if s == nil {
 		return ErrClientNoConnect
 	}
@@ -175,7 +179,7 @@ func (s *session) scheduleCallTimeout(seq uint64, ttl time.Duration) {
 	}
 
 	expire := func() {
-		s.failCall(seq, clientFailure(ClientDeadlineExceeded, "waiting for response", context.DeadlineExceeded))
+		s.failCall(seq, clientFailure(errcode.DeadlineExceeded, "waiting for response", context.DeadlineExceeded))
 	}
 	if s.callTimer == nil && ttl >= wheelTick && ttl <= maxWheelTTL {
 		s.callTimer = timer.NewTimer()

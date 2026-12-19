@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ndsky1003/event/v2/coder"
+	"github.com/ndsky1003/event/v2/errcode"
 	"github.com/ndsky1003/event/v2/flags"
 	"github.com/ndsky1003/event/v2/msgtype"
 )
@@ -94,16 +95,16 @@ func TestSendLocalResult(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Client{ctx: ctx, cancel: cancel, opt: ClientOptions().SetCoderType(coder.Msgp).SetTimeout(time.Second)}
 	defer c.Close()
-	requireCode(t, c.Send(""), ClientInvalidArgs)
-	requireCode(t, c.Send("event", make([]any, 128)...), ClientInvalidArgs)
-	requireCode(t, c.Send("event"), ClientNotConnected)
+	requireCode(t, c.Send(""), errcode.InvalidArgs)
+	requireCode(t, c.Send("event", make([]any, 128)...), errcode.InvalidArgs)
+	requireCode(t, c.Send("event"), errcode.NotConnected)
 	socket, peer := net.Pipe()
 	defer peer.Close()
 	conn := New(ctx, socket, c)
 	c.SetConn(conn)
 	b := c.Builder().BuildReqRandOne().BuildEventName("event").BuildSendOption(SendOptions().SetCoderType(coder.Raw))
-	requireCode(t, b.BuildArgs("wrong").Send(), ClientEncodeError)
-	requireCode(t, b.BuildArgs(make([]byte, maxFrameSize)).Send(), ClientEncodeError)
+	requireCode(t, b.BuildArgs("wrong").Send(), errcode.EncodeError)
+	requireCode(t, b.BuildArgs(make([]byte, maxFrameSize)).Send(), errcode.EncodeError)
 	if err := b.BuildArgs([]byte("ok")).Send(); err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +116,7 @@ func TestSendLocalResult(t *testing.T) {
 	case f := <-conn.sendChan:
 		defer f.Release()
 		m, err := decodeFrame(f.body)
-		if err != nil || m.T != msgtype.Send || m.TimeOut != 0 || m.Seq != 0 || m.Coder != coder.Raw || !m.Flag.Has(flags.WrapError) {
+		if err != nil || m.T != msgtype.Send || m.TimeOut != 0 || m.Seq != 0 || m.Coder != coder.Raw || !m.Flag.Has(flags.Debug) {
 			t.Fatalf("通知帧异常: %v %v", m, err)
 		}
 		listener := &Client{}
@@ -130,12 +131,12 @@ func TestSendLocalResult(t *testing.T) {
 		t.Fatal("未收到本地通知帧")
 	}
 	c.Close()
-	requireCode(t, c.Send("event"), ClientClosed)
+	requireCode(t, c.Send("event"), errcode.Closed)
 }
 
 func TestSendCallbackLogs(t *testing.T) {
-	for _, wrap := range []bool{true, false} {
-		t.Run(map[bool]string{true: "wrapped", false: "plain"}[wrap], func(t *testing.T) {
+	for _, debug := range []bool{true, false} {
+		t.Run(map[bool]string{true: "debug", false: "plain"}[debug], func(t *testing.T) {
 			file, err := os.CreateTemp(t.TempDir(), "callback")
 			if err != nil {
 				t.Fatal(err)
@@ -155,7 +156,7 @@ func TestSendCallbackLogs(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			m, err := c.buildReq(msgtype.Send, "notify", *SendOptions().SetIsWrapError(wrap), "text")
+			m, err := c.buildReq(msgtype.Send, "notify", *SendOptions().SetDebug(debug), "text")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -179,8 +180,8 @@ func TestSendCallbackLogs(t *testing.T) {
 				}
 			}
 			for _, part := range []string{"stage:decode", "stage:invoke", "client:listener"} {
-				if strings.Contains(log, part) != wrap {
-					t.Fatalf("错误包装设置未生效: %s", log)
+				if strings.Contains(log, part) != debug {
+					t.Fatalf("调试设置未生效: %s", log)
 				}
 			}
 		})

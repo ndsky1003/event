@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"github.com/ndsky1003/event/v2/coder"
+	"github.com/ndsky1003/event/v2/errcode"
 	"github.com/ndsky1003/event/v2/eventname"
 	"github.com/ndsky1003/event/v2/flags"
 	"github.com/ndsky1003/event/v2/msg"
 	"github.com/ndsky1003/event/v2/msgtype"
+	"github.com/ndsky1003/event/v2/source"
 )
 
 // Client 保存跨重连的订阅和单调递增的请求序号。
@@ -43,7 +45,7 @@ func Dial(url string, opts ...*ClientOption) *Client {
 		SetCheckInterval(2 * time.Second).
 		SetHeartInterval(10 * time.Second).
 		SetSecret("").
-		SetIsWrapError(true).
+		SetDebug(true).
 		SetCoderType(coder.Msgp).
 		merges(opts...)
 	c.ctx, c.cancel = context.WithCancel(context.TODO())
@@ -110,7 +112,7 @@ func (this *Client) dial(ctx context.Context, addr string) (net.Conn, error) {
 func (this *Client) connect(ctx context.Context) (*Conn, error) {
 	raw, err := this.dial(ctx, this.url)
 	if err != nil {
-		return nil, clientFailure(ClientNotConnected, "dial", err)
+		return nil, clientFailure(errcode.NotConnected, "dial", err)
 	}
 	conn := New(ctx, raw, this, &this.opt.connOption)
 	if err := this.handshake(ctx, conn); err != nil {
@@ -140,22 +142,22 @@ func (this *Client) handshake(ctx context.Context, conn *Conn) error {
 	}
 	body, err := coder.Encode(coder.Msgp, nil, req)
 	if err != nil {
-		return clientFailure(ClientEncodeError, "encode verify req", err)
+		return clientFailure(errcode.EncodeError, "encode verify req", err)
 	}
 	if err = conn.WriteToConn(5*time.Second, body); err != nil {
-		return clientFailure(ClientInternal, "write verify req", err)
+		return clientFailure(errcode.InternalError, "write verify req", err)
 	}
 
 	body, err = conn.Read(5 * time.Second)
 	if err != nil {
-		return clientFailure(ClientInternal, "read verify res", err)
+		return clientFailure(errcode.InternalError, "read verify res", err)
 	}
 	var res msg.MsgVerifyRes
 	if _, err = coder.Decode(coder.Msgp, body, &res); err != nil {
-		return clientFailure(ClientDecodeError, "decode verify res", err)
+		return clientFailure(errcode.DecodeError, "decode verify res", err)
 	}
 	if res.Err != "" {
-		return failure(ClientUnauthorized, res.Err, ErrServer, ErrClient)
+		return failure(source.Server, errcode.Unauthorized, res.Err, ErrServer, ErrClient)
 	}
 	return nil
 }
@@ -165,7 +167,7 @@ func (this *Client) handshake(ctx context.Context, conn *Conn) error {
 func (this *Client) HandleMsg(conn *Conn, body []byte) error {
 	m, err := decodeFrame(body)
 	if err != nil {
-		return clientFailure(ClientDecodeError, "decode message", err)
+		return clientFailure(errcode.DecodeError, "decode message", err)
 	}
 	switch m.T {
 	case msgtype.Res:
@@ -173,7 +175,7 @@ func (this *Client) HandleMsg(conn *Conn, body []byte) error {
 			s.resolve(m)
 		}
 	case msgtype.On:
-		return clientFailure(ClientDecodeError, "unexpected registration request", nil)
+		return clientFailure(errcode.DecodeError, "unexpected registration request", nil)
 	default:
 		go this.func_call(conn, m)
 	}
@@ -222,7 +224,7 @@ func (this *Client) disconnect(conn *Conn) {
 	}
 	this.session.Store(nil)
 	this.rwl.Unlock()
-	s.stop(failure(ClientConnReset, "connection lost", ErrClientConnReset, ErrClient))
+	s.stop(failure(source.Client, errcode.ConnReset, "connection lost", ErrClientConnReset, ErrClient))
 }
 
 // Close 关闭客户端并终止重连循环，幂等。第一次调用返回关闭原因（ErrClient 包装），
@@ -245,7 +247,7 @@ func (this *Client) CloseWithErr(err error) error {
 	this.rwl.Unlock()
 	this.cancel()
 	if s != nil {
-		s.stop(failure(ClientClosed, "client closed", ErrConnClosed, ErrClient, err))
+		s.stop(failure(source.Client, errcode.Closed, "client closed", ErrConnClosed, ErrClient, err))
 	}
 	return err
 }
@@ -254,16 +256,21 @@ func (this *Client) parse(ct coder.T, req_body_data []byte, req_args_count int, 
 	argsValue = make([]reflect.Value, m.argsCount)
 	rest := req_body_data
 	for i := 0; i < m.argsCount; i++ {
-		argType := m.argsType[i]
-		argValue := reflect.New(argType.at)
+		arg := m.argsType[i]
+		// T 和 *T 都解码到 *T，缺参时保留新建的零值。
+		dst := reflect.New(arg.at)
 		if i < req_args_count {
-			if rest, err = coder.Decode(ct, rest, argValue.Interface()); err != nil {
-				ft := m.function.Type()
-				err = Wrapf(RemoteClientDecodeError, err, "decode %v argument %d", ft, i)
+			rest, err = coder.Decode(ct, rest, dst.Interface())
+			if err != nil {
+				err = Wrapf(errcode.DecodeError, err, "decode %v argument %d", m.function.Type(), i)
 				return
 			}
 		}
-		argsValue[i] = argValue.Elem()
+		if arg.isPtr {
+			argsValue[i] = dst
+		} else {
+			argsValue[i] = dst.Elem()
+		}
 	}
 	return
 }
@@ -272,15 +279,19 @@ func writeClientMessage(c *Conn, m *msg.Msg) error {
 	if c == nil {
 		return connectionError(ErrClientNoConnect)
 	}
-	body, err := encodeFrame(m, RemoteClientResponseTooLarge, RemoteClientInternal)
+	src, origin := source.Client, ErrClient
+	if m.T == msgtype.Res {
+		src, origin = source.RemoteClient, ErrRemoteClient
+	}
+	body, err := encodeFrame(m, src)
 	if err != nil {
-		return clientFailure(ClientEncodeError, "encode message", err)
+		return failure(src, errcode.EncodeError, "encode message: "+err.Error(), origin, err)
 	}
 	if err := c.Write(body); err != nil {
 		if errors.Is(err, ErrConnClosed) || c.IsClosed() {
-			return failure(ClientClosed, err.Error(), ErrClient, ErrConnClosed, err)
+			return failure(src, errcode.Closed, err.Error(), origin, ErrConnClosed, err)
 		}
-		return clientFailure(ClientInternal, "write message", err)
+		return failure(src, errcode.InternalError, "write message: "+err.Error(), origin, err)
 	}
 	return nil
 }
@@ -324,22 +335,26 @@ func (this *Client) emitAsync(t msgtype.T, en eventname.T, opt SendOption, args 
 func (this *Client) buildReq(t msgtype.T, en eventname.T, opt SendOption, args ...any) (msg.Msg, error) {
 	opt.mergeClientOption(this.opt)
 	req := msg.Msg{T: t, EventName: en, Coder: *opt.ct}
-	if opt.is_wrap_err == nil || *opt.is_wrap_err {
-		req.Flag.With(flags.WrapError)
+	if opt.debug == nil || *opt.debug {
+		req.Flag.With(flags.Debug)
 	}
 	if en == "" {
-		return req, clientFailure(ClientInvalidArgs, "event name empty", nil)
+		return req, clientFailure(errcode.InvalidArgs, "event name empty", nil)
 	}
 	// BodyCount 是 int8，溢出会导致接收端跳过参数解码。
 	if len(args) > math.MaxInt8 {
-		return req, clientFailure(ClientInvalidArgs, fmt.Sprintf("too many args:%d,limit %d", len(args), math.MaxInt8), nil)
+		return req, clientFailure(errcode.InvalidArgs, fmt.Sprintf("too many args:%d,limit %d", len(args), math.MaxInt8), nil)
 	}
 	req.BodyCount = int8(len(args))
 	for _, arg := range args {
+		// 按零值编码空指针，生成的结构体解码器无法直接读取 nil。
+		if v := reflect.ValueOf(arg); v.Kind() == reflect.Pointer && v.IsNil() {
+			arg = reflect.New(v.Type().Elem()).Interface()
+		}
 		data, err := coder.Encode(req.Coder, req.Data, arg)
 		if err != nil {
 			req.Data = nil
-			return req, clientFailure(ClientEncodeError, "encode argument", err)
+			return req, clientFailure(errcode.EncodeError, "encode argument", err)
 		}
 		req.Data = data
 	}

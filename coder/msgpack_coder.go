@@ -6,8 +6,8 @@ package coder
 //     （业务方 codegen 生成）时走这条，基于 []byte、零分配。
 //   - msgpack 反射回退：其余类型走 vmihailenco/msgpack 反射编码。
 //
-// 两条路径产出的都是标准 MessagePack 字节（struct 默认 map 格式），因此可互通：
-// 一个进程用 msgp 编码、另一个进程用 msgpack 解码，或反之。
+// 两条路径产出的都是标准 MessagePack 字节（struct 默认 map 格式），普通字段可互通：
+// time.Time 等扩展类型可能使用不同的扩展编号，两端应使用相同的编解码实现。
 //
 // 互通的前提与约定：
 //

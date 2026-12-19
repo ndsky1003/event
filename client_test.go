@@ -60,18 +60,18 @@ func TestOnRejectsVariadicCallback(t *testing.T) {
 }
 
 func TestBuildReqSendOptions(t *testing.T) {
-	c := &Client{opt: ClientOptions().SetCoderType(coder.Raw).SetIsWrapError(true).SetTimeout(time.Second)}
+	c := &Client{opt: ClientOptions().SetCoderType(coder.Raw).SetDebug(true).SetTimeout(time.Second)}
 	req, err := c.buildReq(msgtype.Req, "default", SendOption{}, []byte("data"))
-	if err != nil || req.Coder != coder.Raw || !req.Flag.Has(flags.WrapError) || req.TimeOut != int64(time.Second) {
+	if err != nil || req.Coder != coder.Raw || !req.Flag.Has(flags.Debug) || req.TimeOut != int64(time.Second) {
 		t.Fatalf("未继承客户端默认配置: msg=%v err=%v", req, err)
 	}
-	opt := SendOptions().SetCoderType(coder.JSON).SetIsWrapError(false).SetTimeout(0)
+	opt := SendOptions().SetCoderType(coder.JSON).SetDebug(false).SetTimeout(0)
 	req, err = c.buildReq(msgtype.Req, "override", *opt, "data")
-	if err != nil || req.Coder != coder.JSON || req.Flag.Has(flags.WrapError) || req.TimeOut != 0 {
+	if err != nil || req.Coder != coder.JSON || req.Flag.Has(flags.Debug) || req.TimeOut != 0 {
 		t.Fatalf("单次发送配置未生效: msg=%v err=%v", req, err)
 	}
 	req, err = c.buildReq(msgtype.On, "register", *SendOptions().SetTimeout(2 * time.Second))
-	if err != nil || req.Coder != coder.Raw || !req.Flag.Has(flags.WrapError) || req.TimeOut != int64(2*time.Second) {
+	if err != nil || req.Coder != coder.Raw || !req.Flag.Has(flags.Debug) || req.TimeOut != int64(2*time.Second) {
 		t.Fatalf("注册应只覆盖超时: msg=%v err=%v", req, err)
 	}
 }
